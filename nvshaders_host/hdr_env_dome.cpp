@@ -280,7 +280,14 @@ void HdrEnvDome::integrateBrdf(uint32_t dimension, nvvk::Image& target, const st
   NVVK_CHECK(m_alloc->createImage(target, imageInfo, DEFAULT_VkImageViewCreateInfo));
   NVVK_DBG_NAME(target.image);
   NVVK_DBG_NAME(target.descriptor.imageView);
-  m_samplerPool->acquireSampler(target.descriptor.sampler);
+  // Clamp to edge: the table holds values at texel centers, and a lookup at N.V = 1 or roughness 1 (uv 0 or 1) must read
+  // the edge texel, not blend it with the opposite edge as the default REPEAT mode does.
+  m_samplerPool->acquireSampler(target.descriptor.sampler, {.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                                            .magFilter    = VK_FILTER_LINEAR,
+                                                            .minFilter    = VK_FILTER_LINEAR,
+                                                            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                                            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                                            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE});
   NVVK_DBG_NAME(target.descriptor.sampler);
 
   target.descriptor.imageLayout = VK_IMAGE_LAYOUT_GENERAL;

@@ -104,7 +104,8 @@ public:
   ProfilerGpuTimer& operator=(const ProfilerGpuTimer&) = delete;
 
   // `profilerTimeline` pointer is copied and must be kept alive during this class lifetime.
-  // `commandQueue` is only used here to obtain the timestamp frequency.
+  // `commandQueue` gives the timestamp frequency, and its clock calibration puts the GPU times on the
+  // clock of the CPU times; it is kept and must be kept alive during this class lifetime.
   void init(nvutils::ProfilerTimeline* profilerTimeline, ID3D12Device* device, ID3D12CommandQueue* commandQueue, bool useLabels);
   void deinit();
 
@@ -220,9 +221,12 @@ protected:
   static constexpr uint32_t kUntagged     = ~uint32_t(0);      // resolved without a tag (no WriteBufferImmediate)
   static constexpr uint32_t kNoTimestamps = ~uint32_t(0) - 1;  // recorded on a copy list: a GPU time of zero
 
-  // Reads the GPU time of the section whose queries start at `idx`; with
+  // Reads the GPU range of the section whose queries start at `idx`; with
   // `consume`, the section no longer reports afterwards (frame sections).
-  bool provideTime(PoolContainer& container, uint32_t idx, double& time, bool consume);
+  bool provideTime(PoolContainer& container, uint32_t idx, nvutils::ProfilerTimeline::GpuTimeRange& range, bool consume);
+  // both under one base, calibrate() may replace it on another thread
+  void toMicroseconds(uint64_t begin, uint64_t end, nvutils::ProfilerTimeline::GpuTimeRange& range);
+  bool calibrate();
   // Records the end timestamp, the resolve and its tag (m_asyncMutex held for m_async).
   void cmdEnd(PoolContainer& container, ID3D12GraphicsCommandList* cmd, uint32_t idxEnd);
 
@@ -236,6 +240,18 @@ protected:
   ID3D12Device* m_device{nullptr};
   bool          m_useLabels{false};
   uint64_t      m_frequency{1};  // ticks per second (ID3D12CommandQueue::GetTimestampFrequency)
+  ID3D12CommandQueue* m_commandQueue{nullptr};
+  // matches GPU and CPU times: when valid, the GPU `timestamp` corresponds to `time` in microseconds.
+  // Set on the first read, with `time` 0 at that timestamp, or by calibrate(), with `time` from
+  // ProfilerManager::getMicroseconds when the queue's clock was read.
+  struct TimestampBase
+  {
+    uint64_t timestamp = 0;
+    double   time      = 0;
+    bool     valid     = false;
+  };
+  TimestampBase m_timestampBase;
+  std::mutex    m_timestampBaseMutex;
   // D3D12_COMMAND_LIST_SUPPORT_FLAGS of WriteBufferImmediate (bit 1 << list type).
   uint32_t m_writeImmediateSupport{0};
 

@@ -128,6 +128,9 @@ private:
 
   void displayTableNode(const EntryNode& node, bool detailed, uint32_t defaultOpenLevels, uint32_t depth, double gpuTotal = 0.0, double cpuTotal = 0.0);
 
+  // rows before rows[index] of the same name, the row's ImGui ID next to its name
+  static int sameNameIndex(const std::vector<EntryNode>& rows, size_t index);
+
   void renderTable(View& view);
 
   // Rendering the data as a PieChart, showing the percentage of utilization

@@ -101,22 +101,42 @@ public:
     uint32_t subFrame : 4;
   };
 
+  // GPU begin and end of a section in microseconds, see `GpuTimeProvider::clockDomain`
+  struct GpuTimeRange
+  {
+    double begin = 0;
+    double end   = 0;
+  };
+
   // GPU times for a FrameSections are queried at "frameEnd" with the use of this function.
-  // It returns true if the queried result was available, and writes the microseconds into gpuTime.
-  typedef std::function<bool(FrameSectionID, double& gpuTime)> gpuFrameTimeProvider_fn;
-  // GPU times for AsyncSectionID are queried at "
-  typedef std::function<bool(AsyncSectionID, double& gpuTime)> gpuAsyncTimeProvider_fn;
+  // It returns true if the queried result was available, and writes it into gpuRange.
+  typedef std::function<bool(FrameSectionID, GpuTimeRange& gpuRange)> gpuFrameTimeProvider_fn;
+  // GPU times for AsyncSectionID are queried when getting the async snapshot or timer info.
+  typedef std::function<bool(AsyncSectionID, GpuTimeRange& gpuRange)> gpuAsyncTimeProvider_fn;
   // GPU times for UpdateSectionID are queried at "frameEnd", like the frame ones.
-  typedef std::function<bool(UpdateSectionID, double& gpuTime)> gpuUpdateTimeProvider_fn;
+  typedef std::function<bool(UpdateSectionID, GpuTimeRange& gpuRange)> gpuUpdateTimeProvider_fn;
 
   // This class can hold timer sections from different APIs (Vk, GL, CUDA...). We use the
   // below struct to serve as API agnostic interface.
   struct GpuTimeProvider
   {
-    std::string              apiName;
+    // clockDomain of ranges on the ProfilerManager::getMicroseconds clock, the one of the CPU times
+    static constexpr uint64_t CLOCK_DOMAIN_PROFILER = 1;
+
+    std::string apiName;
+    // 0: only the duration of a GpuTimeRange is meaningful.
+    // Otherwise the ranges of all providers with the same clockDomain are on one clock, across queues.
+    // The GPU "Frame" time then merges the top level sections, overlapping work counts once.
+    // CLOCK_DOMAIN_PROFILER adds "GPU Idle", the time from the previous GPU frame end or the
+    // CPU frame begin, whichever is later, to the GPU frame end not covered by the frame's work,
+    // and "Latency", from the CPU frame begin to the GPU frame end.
+    uint64_t                 clockDomain = 0;
     gpuFrameTimeProvider_fn  frameFunction;
     gpuAsyncTimeProvider_fn  asyncFunction;
     gpuUpdateTimeProvider_fn updateFunction;
+    // optional, called once per frame at frameEnd before the frame's sections are read,
+    // e.g. to correlate the GPU clock with ProfilerManager::getMicroseconds
+    std::function<void()> calibrateFunction;
 
     // Utility functions that help converting the FrameSectionID or AsyncSectionID to a linear array index.
     // Useful for GPU timer classes to manage resources as big arrays, or pools of arrays.
@@ -410,6 +430,10 @@ protected:
 
     m_frame.averagingCount     = createInfo.frameAveragingCount;
     m_frame.averagingCountLast = createInfo.frameAveragingCount;
+    m_frame.cpuTime.init(createInfo.frameAveragingCount);
+    m_frame.gpuTime.init(createInfo.frameAveragingCount);
+    m_frame.gpuIdleTime.init(createInfo.frameAveragingCount);
+    m_frame.latencyTime.init(createInfo.frameAveragingCount);
 
     grow(m_frame.sections, createInfo.defaultTimers, createInfo.frameAveragingCount);
     grow(m_async.sections, createInfo.defaultTimers, 0);
@@ -427,6 +451,9 @@ protected:
 
   bool frameGetTimerInfo(uint32_t i, TimerInfo& info);
   void frameInternalSnapshot();
+  // length of the union of m_frame.gpuRanges, without what the previous frame's covered,
+  // the union becomes m_frame.gpuRangesLast
+  double frameMergeGpuRanges(uint64_t domain);
 
   bool asyncGetTimerInfo(uint32_t i, TimerInfo& info) const;
 
@@ -594,8 +621,7 @@ protected:
     // count of last frame a reset occured
     uint32_t countLastReset = 0;
 
-    bool     hasSplitter = false;
-    uint32_t level       = 0;
+    uint32_t level = 0;
 
     uint32_t sectionsCount     = 0;
     uint32_t sectionsCountLast = 0;
@@ -605,6 +631,19 @@ protected:
     TimeValues gpuTime;
 
     std::vector<SectionData> sections;
+
+    // GPU ranges of the top level sections, merged at frameEnd
+    std::vector<GpuTimeRange> gpuRanges;
+    // the previous frame's merged ranges, sorted and disjoint, and their clockDomain, 0 if not merged
+    std::vector<GpuTimeRange> gpuRangesLast;
+    uint64_t                  gpuRangesDomain = 0;
+
+    // per subFrame, ProfilerManager::getMicroseconds at frameBegin
+    std::array<double, MAX_FRAME_DELAY> cpuBegins = {};
+    TimeValues                          gpuIdleTime;
+    TimeValues                          latencyTime;
+    // providers calibrated in this frameEnd
+    std::vector<GpuTimeProvider*> calibrated;
   };
 
   struct AsyncData

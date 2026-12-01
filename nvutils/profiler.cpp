@@ -118,20 +118,19 @@ void ProfilerTimeline::frameAccumulationSplit()
 
   m_frame.sections[sectionID.id].level    = m_frame.level;
   m_frame.sections[sectionID.id].splitter = true;
-
-  m_frame.hasSplitter = true;
 }
 
 void ProfilerTimeline::frameBegin()
 {
-  m_frame.hasSplitter    = false;
-  m_frame.level          = 1;
-  m_frame.sectionsCount  = 0;
+  m_frame.level         = 1;
+  m_frame.sectionsCount = 0;
   // update sections keep their slots, only the nesting restarts
   m_update.level         = 1;
   m_update.openParent    = ~0u;
   m_frame.cpuCurrentTime = -m_profiler->getMicroseconds();
   m_inFrame              = true;
+
+  m_frame.cpuBegins[m_frame.count % m_info.frameDelay] = -m_frame.cpuCurrentTime;
 }
 
 void ProfilerTimeline::frameEnd()
@@ -159,6 +158,8 @@ void ProfilerTimeline::frameEnd()
     }
     m_frame.cpuTime.reset();
     m_frame.gpuTime.reset();
+    m_frame.gpuIdleTime.reset();
+    m_frame.latencyTime.reset();
 
     m_frame.countLastReset = m_frame.count;
   }
@@ -172,6 +173,8 @@ void ProfilerTimeline::frameEnd()
     }
     m_frame.cpuTime.init(m_frame.averagingCount);
     m_frame.gpuTime.init(m_frame.averagingCount);
+    m_frame.gpuIdleTime.init(m_frame.averagingCount);
+    m_frame.latencyTime.init(m_frame.averagingCount);
 
     m_frame.averagingCountLast = m_frame.averagingCount;
   }
@@ -181,6 +184,30 @@ void ProfilerTimeline::frameEnd()
   {
     double   gpuTime      = 0;
     uint32_t gpuLastLevel = ~0;
+    uint32_t queryFrame   = (m_frame.count + 1) % m_info.frameDelay;
+    // clockDomain of the top level sections, 0 if they differ
+    constexpr uint64_t CLOCK_DOMAIN_BEFORE_FIRST = ~uint64_t(0);
+    uint64_t           gpuDomain                 = CLOCK_DOMAIN_BEFORE_FIRST;
+    m_frame.gpuRanges.clear();
+
+    m_frame.calibrated.clear();
+    for(uint32_t i = 0; i < m_frame.sectionsCount; i++)
+    {
+      GpuTimeProvider* provider = m_frame.sections[i].gpuTimeProvider;
+      if(!provider || !provider->calibrateFunction)
+        continue;
+
+      bool calibrated = false;
+      for(size_t c = 0; c < m_frame.calibrated.size(); c++)
+      {
+        calibrated = calibrated || m_frame.calibrated[c] == provider;
+      }
+      if(!calibrated)
+      {
+        provider->calibrateFunction();
+        m_frame.calibrated.push_back(provider);
+      }
+    }
 
     for(uint32_t i = 0; i < m_frame.sectionsCount; i++)
     {
@@ -189,12 +216,16 @@ void ProfilerTimeline::frameEnd()
       if(section.splitter)
         continue;
 
-      uint32_t       queryFrame = (m_frame.count + 1) % m_info.frameDelay;
       FrameSectionID sec;
       sec.id       = i;
       sec.subFrame = queryFrame;
 
-      bool available = !section.gpuTimeProvider || section.gpuTimeProvider->frameFunction(sec, section.gpuTimes[queryFrame]);
+      GpuTimeRange range{};
+      bool         available = !section.gpuTimeProvider || section.gpuTimeProvider->frameFunction(sec, range);
+      if(section.gpuTimeProvider && available)
+      {
+        section.gpuTimes[queryFrame] = range.end - range.begin;
+      }
 
       // reset gpu last level, if we start a new section on a lower level
       if(gpuLastLevel != ~0 && section.level < gpuLastLevel)
@@ -212,8 +243,47 @@ void ProfilerTimeline::frameEnd()
         {
           gpuTime += section.gpuTimes[queryFrame];
           gpuLastLevel = section.level;
+
+          if(section.gpuTimeProvider)
+          {
+            uint64_t domain = section.gpuTimeProvider->clockDomain;
+            gpuDomain       = (gpuDomain == CLOCK_DOMAIN_BEFORE_FIRST || gpuDomain == domain) ? domain : 0;
+            m_frame.gpuRanges.push_back(range);
+          }
         }
       }
+    }
+
+    // the sum counts overlapping sections twice, merge them when they are on one clock
+    if(gpuDomain != 0 && gpuDomain != CLOCK_DOMAIN_BEFORE_FIRST)
+    {
+      // the previous frame's GPU end, the merge replaces its ranges
+      double lastEnd = std::numeric_limits<double>::lowest();
+      if(m_frame.gpuRangesDomain == gpuDomain && !m_frame.gpuRangesLast.empty())
+      {
+        lastEnd = m_frame.gpuRangesLast.back().end;
+      }
+      gpuTime = frameMergeGpuRanges(gpuDomain);
+
+      const std::vector<GpuTimeRange>& merged = m_frame.gpuRangesLast;
+      if(gpuDomain == GpuTimeProvider::CLOCK_DOMAIN_PROFILER && !merged.empty())
+      {
+        // gaps before the CPU frame begin are the app's, not this frame's
+        double cpuBegin = m_frame.cpuBegins[queryFrame];
+        double begin    = std::max(lastEnd, cpuBegin);
+        double end      = merged.back().end;
+        double idle     = end - begin;
+        for(size_t i = 0; i < merged.size(); i++)
+        {
+          idle -= std::max(0.0, merged[i].end - std::max(merged[i].begin, begin));
+        }
+        m_frame.gpuIdleTime.add(std::max(0.0, idle));
+        m_frame.latencyTime.add(end - cpuBegin);
+      }
+    }
+    else
+    {
+      m_frame.gpuRangesDomain = 0;
     }
 
     m_frame.gpuTime.add(gpuTime);
@@ -231,9 +301,50 @@ void ProfilerTimeline::frameEnd()
 }
 
 
+double ProfilerTimeline::frameMergeGpuRanges(uint64_t domain)
+{
+  std::vector<GpuTimeRange>& ranges = m_frame.gpuRanges;
+  std::sort(ranges.begin(), ranges.end(), [](const GpuTimeRange& a, const GpuTimeRange& b) { return a.begin < b.begin; });
+
+  size_t count = 0;
+  for(size_t i = 0; i < ranges.size(); i++)
+  {
+    const GpuTimeRange range = ranges[i];
+    if(range.end <= range.begin)
+      continue;
+    if(count && range.begin <= ranges[count - 1].end)
+      ranges[count - 1].end = std::max(ranges[count - 1].end, range.end);
+    else
+      ranges[count++] = range;
+  }
+  ranges.resize(count);
+
+  // work the previous frame's ranges covered was counted there, their gaps were not
+  std::vector<GpuTimeRange>& last = m_frame.gpuRangesLast;
+  if(m_frame.gpuRangesDomain != domain)
+    last.clear();
+  double time = 0;
+  for(size_t i = 0; i < ranges.size(); i++)
+  {
+    time += ranges[i].end - ranges[i].begin;
+    for(size_t l = 0; l < last.size(); l++)
+    {
+      time -= std::max(0.0, std::min(ranges[i].end, last[l].end) - std::max(ranges[i].begin, last[l].begin));
+    }
+  }
+
+  std::swap(ranges, last);
+  m_frame.gpuRangesDomain = domain;
+  return time;
+}
+
 void ProfilerTimeline::frameInternalSnapshot()
 {
   std::lock_guard lock(m_frameSnapshotMutex);
+
+  // keep the last rows while the sections reset, rather than an empty frame
+  if(!m_frame.cpuTime.validCount && !m_frameSnapshot.timerInfos.empty())
+    return;
 
   m_frameSnapshot.timerInfos.clear();
   m_frameSnapshot.timerNames.clear();
@@ -286,6 +397,25 @@ void ProfilerTimeline::frameInternalSnapshot()
       m_frameSnapshot.timerApiNames.push_back(section.gpuTimeProvider ? section.gpuTimeProvider->apiName : "");
     }
   }
+
+  // GPU only, after the sections so they do not nest below one
+  auto addGpuRow = [this](const char* name, TimeValues& values) {
+    if(!values.validCount)
+      return;
+    TimerInfo row{};
+    row.numAveraged     = values.validCount;
+    row.gpu.last        = values.valueLast;
+    row.gpu.average     = values.getAveraged();
+    row.gpu.absMaxValue = values.absMaxValue;
+    row.gpu.absMinValue = values.absMinValue;
+    row.gpu.times       = values.times;
+    row.gpu.index       = values.cycleIndex;
+    m_frameSnapshot.timerInfos.push_back(row);
+    m_frameSnapshot.timerNames.push_back(name);
+    m_frameSnapshot.timerApiNames.push_back("GPU");
+  };
+  addGpuRow("GPU Idle", m_frame.gpuIdleTime);
+  addGpuRow("Latency", m_frame.latencyTime);
 }
 
 ProfilerTimeline::FrameSectionID ProfilerTimeline::frameGetSectionID()
@@ -488,7 +618,7 @@ bool ProfilerTimeline::frameGetTimerInfo(uint32_t i, TimerInfo& info)
   info.cpu.index       = section.cpuTime.cycleIndex;
   info.gpu.index       = section.gpuTime.cycleIndex;
   bool found           = false;
-  if(section.level != LEVEL_SINGLESHOT && m_frame.hasSplitter)
+  if(section.level != LEVEL_SINGLESHOT)
   {
     for(uint32_t n = i + 1; n < m_frame.sectionsCountLast; n++)
     {
@@ -526,9 +656,10 @@ bool ProfilerTimeline::asyncGetTimerInfo(uint32_t i, TimerInfo& info) const
   sectionID.id = i;
 
   // query
-  double cpuTime   = section.cpuTimes[0];
-  double gpuTime   = 0;
-  bool   available = (!section.gpuTimeProvider || section.gpuTimeProvider->asyncFunction(sectionID, gpuTime));
+  double       cpuTime = section.cpuTimes[0];
+  GpuTimeRange gpuRange{};
+  bool         available = (!section.gpuTimeProvider || section.gpuTimeProvider->asyncFunction(sectionID, gpuRange));
+  double       gpuTime   = gpuRange.end - gpuRange.begin;
 
   if(available)
   {
@@ -716,15 +847,15 @@ void ProfilerTimeline::updateResolvePending()
       sec.id       = entry ? section.entrySlots[entry - 1] : slot;
       sec.subFrame = queryFrame;
 
-      const SectionData& measured     = m_update.sections[sec.id];
-      double             entryGpuTime = 0;
+      const SectionData& measured = m_update.sections[sec.id];
+      GpuTimeRange       entryGpuRange{};
       // a provider without updateFunction gives no GPU time
       if(measured.gpuTimeProvider && measured.gpuTimeProvider->updateFunction)
       {
-        available = measured.gpuTimeProvider->updateFunction(sec, entryGpuTime);
+        available = measured.gpuTimeProvider->updateFunction(sec, entryGpuRange);
       }
       cpuTime += measured.cpuTimes[queryFrame];
-      gpuTime += entryGpuTime;
+      gpuTime += entryGpuRange.end - entryGpuRange.begin;
     }
     if(!available)
     {

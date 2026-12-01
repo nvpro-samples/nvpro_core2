@@ -17,13 +17,22 @@
 * SPDX-License-Identifier: Apache-2.0
 */
 
+#include <algorithm>
 #include <cassert>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#include <nvutils/logger.hpp>
+#include <vulkan/vk_enum_string_helper.h>
 
 #include "check_error.hpp"
 #include "profiler_vk.hpp"
 #include "debug_util.hpp"
 
 namespace nvvk {
+
+static bool hasDeviceTimeDomain(VkPhysicalDevice physicalDevice);
 
 ProfilerGpuTimer::~ProfilerGpuTimer()
 {
@@ -50,20 +59,30 @@ void ProfilerGpuTimer::init(nvutils::ProfilerTimeline* profilerTimeline, VkDevic
 
   uint32_t validBits = queueProperties[queueFamilyIndex].timestampValidBits;
 
-  m_queueFamilyMask            = validBits == 64 ? uint64_t(-1) : ((uint64_t(1) << validBits) - uint64_t(1));
-  m_timeProvider.apiName       = "VK";
-  m_timeProvider.frameFunction = [&](nvutils::ProfilerTimeline::FrameSectionID sec, double& gpuTime) {
+  m_timestampShift = 64 - std::max(validBits, 1u);
+  m_timestampBase  = {};
+
+  m_timeProvider.apiName           = "VK";
+  m_timeProvider.clockDomain       = hasDeviceTimeDomain(physicalDevice) ? uint64_t(this) : 0;
+  m_timeProvider.calibrateFunction = {};
+  // vkGetCalibratedTimestampsKHR is loaded when the extension is enabled
+  if(m_timeProvider.clockDomain && vkGetCalibratedTimestampsKHR && calibrate())
+  {
+    m_timeProvider.clockDomain       = nvutils::ProfilerTimeline::GpuTimeProvider::CLOCK_DOMAIN_PROFILER;
+    m_timeProvider.calibrateFunction = [this]() { calibrate(); };
+  }
+  m_timeProvider.frameFunction = [&](nvutils::ProfilerTimeline::FrameSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     uint32_t idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_frame, idx, gpuTime);
+    return provideTime(m_frame, idx, range);
   };
-  m_timeProvider.asyncFunction = [&](nvutils::ProfilerTimeline::AsyncSectionID sec, double& gpuTime) {
+  m_timeProvider.asyncFunction = [&](nvutils::ProfilerTimeline::AsyncSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     std::lock_guard lock(m_asyncMutex);
     uint32_t        idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_async, idx, gpuTime);
+    return provideTime(m_async, idx, range);
   };
-  m_timeProvider.updateFunction = [&](nvutils::ProfilerTimeline::UpdateSectionID sec, double& gpuTime) {
+  m_timeProvider.updateFunction = [&](nvutils::ProfilerTimeline::UpdateSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     uint32_t idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_update, idx, gpuTime);
+    return provideTime(m_update, idx, range);
   };
 
   resizePool(m_frame, PoolContainer::POOL_QUERY_COUNT);
@@ -226,7 +245,89 @@ void ProfilerGpuTimer::cmdAsyncEndSection(VkCommandBuffer cmd, nvutils::Profiler
 }
 
 
-bool ProfilerGpuTimer::provideTime(const PoolContainer& container, uint32_t idxBegin, double& gpuTime) const
+// The device time domain of VK_KHR_calibrated_timestamps is one clock for the timestamps of all queues.
+static bool hasDeviceTimeDomain(VkPhysicalDevice physicalDevice)
+{
+  uint32_t extensionCount = 0;
+  vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr);
+  std::vector<VkExtensionProperties> extensions(extensionCount);
+  vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, extensions.data());
+  bool supported = false;
+  for(size_t i = 0; i < extensions.size(); i++)
+  {
+    supported = supported || strcmp(extensions[i].extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0;
+  }
+  if(!supported || !vkGetPhysicalDeviceCalibrateableTimeDomainsKHR)
+  {
+    return false;
+  }
+
+  uint32_t domainCount = 0;
+  vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(physicalDevice, &domainCount, nullptr);
+  std::vector<VkTimeDomainKHR> domains(domainCount);
+  vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(physicalDevice, &domainCount, domains.data());
+  for(size_t i = 0; i < domains.size(); i++)
+  {
+    if(domains[i] == VK_TIME_DOMAIN_DEVICE_KHR)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ProfilerGpuTimer::toMicroseconds(uint64_t begin, uint64_t end, nvutils::ProfilerTimeline::GpuTimeRange& range) const
+{
+  std::lock_guard lock(m_timestampBaseMutex);
+  // relative to a base, keeps the doubles small
+  if(!m_timestampBase.valid)
+  {
+    m_timestampBase = {begin, 0, true};
+  }
+  // within the valid bits, the counter may wrap; begin may be before the base, end is never before begin
+  int64_t  deltaBegin = int64_t((begin - m_timestampBase.timestamp) << m_timestampShift) >> m_timestampShift;
+  uint64_t deltaEnd   = ((end - begin) << m_timestampShift) >> m_timestampShift;
+  double   period     = double(m_frequency) / double(1000);
+  range.begin         = m_timestampBase.time + double(deltaBegin) * period;
+  range.end           = range.begin + double(deltaEnd) * period;
+  // the next begin read stays within half the counter period of this one
+  m_timestampBase = {begin, range.begin, true};
+}
+
+// The device clock read between two reads of the profiler clock, the tightest of a few tries.
+bool ProfilerGpuTimer::calibrate()
+{
+  nvutils::ProfilerManager*    profiler = m_profilerTimeline->getProfiler();
+  VkCalibratedTimestampInfoKHR info     = {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR};
+  info.timeDomain                       = VK_TIME_DOMAIN_DEVICE_KHR;
+
+  TimestampBase best;
+  double        bestWindow = std::numeric_limits<double>::max();
+  for(uint32_t i = 0; i < 3; i++)
+  {
+    uint64_t timestamp = 0;
+    uint64_t deviation = 0;
+    double   before    = profiler->getMicroseconds();
+    VkResult result    = vkGetCalibratedTimestampsKHR(m_device, 1, &info, &timestamp, &deviation);
+    if(result != VK_SUCCESS)
+    {
+      LOGW("vkGetCalibratedTimestampsKHR failed: %s\n", string_VkResult(result));
+      return false;
+    }
+    double after = profiler->getMicroseconds();
+    if(after - before < bestWindow)
+    {
+      bestWindow = after - before;
+      best       = {timestamp, (before + after) * 0.5, true};
+    }
+  }
+
+  std::lock_guard lock(m_timestampBaseMutex);
+  m_timestampBase = best;
+  return true;
+}
+
+bool ProfilerGpuTimer::provideTime(const PoolContainer& container, uint32_t idxBegin, nvutils::ProfilerTimeline::GpuTimeRange& range) const
 {
   uint32_t    idxInPool;
   VkQueryPool queryPool = getPool(container, idxBegin, idxInPool);
@@ -237,8 +338,7 @@ bool ProfilerGpuTimer::provideTime(const PoolContainer& container, uint32_t idxB
 
   if(result == VK_SUCCESS)
   {
-    uint64_t mask = m_queueFamilyMask;
-    gpuTime       = (double((times[1] & mask) - (times[0] & mask)) * double(m_frequency)) / double(1000);
+    toMicroseconds(times[0], times[1], range);
     return true;
   }
   else

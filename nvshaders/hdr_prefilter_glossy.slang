@@ -55,7 +55,10 @@ float3 ggxSample(float2 xi, float alpha)
 {
   float phi       = 2.0F * M_PI * xi.x;
   float cos_theta = sqrt((1.0F - xi.y) / (1.0F + (alpha * alpha - 1.0F) * xi.y));
-  float sin_theta = sqrt(1.0F - cos_theta * cos_theta);
+  // The ratio above can round to just over 1 at a tiny alpha, and sqrt of the negative would be NaN: a NaN half-vector
+  // fails the n_dot_l > 0 test in the caller, so those samples would be silently dropped (same as hdr_integrate_brdf.slang).
+  cos_theta       = min(cos_theta, 1.0F);
+  float sin_theta = sqrt(max(1.0F - cos_theta * cos_theta, 0.0F));
   return float3(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
 }
 

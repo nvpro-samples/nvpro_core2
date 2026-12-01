@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2014-2025, NVIDIA CORPORATION.  All rights reserved.
+* Copyright (c) 2014-2026, NVIDIA CORPORATION.  All rights reserved.
 *
 * Licensed under the Apache License, Version 2.0 (the "License");
 * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
 * See the License for the specific language governing permissions and
 * limitations under the License.
 *
-* SPDX-FileCopyrightText: Copyright (c) 2014-2025, NVIDIA CORPORATION.
+* SPDX-FileCopyrightText: Copyright (c) 2014-2026, NVIDIA CORPORATION.
 * SPDX-License-Identifier: Apache-2.0
 */
 
@@ -35,15 +35,19 @@ void ProfilerGpuTimer::init(nvutils::ProfilerTimeline* profilerTimeline)
   m_profilerTimeline = profilerTimeline;
 
 
-  m_timeProvider.apiName       = "GL";
-  m_timeProvider.frameFunction = [&](nvutils::ProfilerTimeline::FrameSectionID sec, double& gpuTime) {
+  m_timestampBase = 0;
+
+  m_timeProvider.apiName = "GL";
+  // one context, one clock
+  m_timeProvider.clockDomain = uint64_t(this);
+  m_timeProvider.frameFunction = [&](nvutils::ProfilerTimeline::FrameSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     uint32_t idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_frame, idx, gpuTime);
+    return provideTime(m_frame, idx, range);
   };
-  m_timeProvider.asyncFunction = [&](nvutils::ProfilerTimeline::AsyncSectionID sec, double& gpuTime) {
+  m_timeProvider.asyncFunction = [&](nvutils::ProfilerTimeline::AsyncSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     std::lock_guard lock(m_asyncMutex);
     uint32_t        idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_async, idx, gpuTime);
+    return provideTime(m_async, idx, range);
   };
 
   resizePool(m_frame, PoolContainer::POOL_QUERY_COUNT);
@@ -138,7 +142,18 @@ void ProfilerGpuTimer::frameAccumulationSplit()
 }
 
 
-bool ProfilerGpuTimer::provideTime(const PoolContainer& container, uint32_t idxBegin, double& gpuTime) const
+double ProfilerGpuTimer::toMicroseconds(uint64_t timestamp) const
+{
+  // relative to the first timestamp read, keeps the doubles small
+  uint64_t base = 0;
+  if(m_timestampBase.compare_exchange_strong(base, timestamp))
+  {
+    base = timestamp;
+  }
+  return double(int64_t(timestamp - base)) / double(1000);
+}
+
+bool ProfilerGpuTimer::provideTime(const PoolContainer& container, uint32_t idxBegin, nvutils::ProfilerTimeline::GpuTimeRange& range) const
 {
   uint32_t        idxInPool;
   const uint32_t* queryPool = getPoolEnd(container, idxBegin, idxInPool);
@@ -153,7 +168,8 @@ bool ProfilerGpuTimer::provideTime(const PoolContainer& container, uint32_t idxB
     glGetQueryObjectui64v(queryPool[idxInPool + 0], GL_QUERY_RESULT, &beginTime);
     glGetQueryObjectui64v(queryPool[idxInPool + 1], GL_QUERY_RESULT, &endTime);
 
-    gpuTime = double(endTime - beginTime) / double(1000);
+    range.begin = toMicroseconds(beginTime);
+    range.end   = toMicroseconds(endTime);
 
     return true;
   }

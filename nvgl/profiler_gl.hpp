@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2014-2025, NVIDIA CORPORATION.  All rights reserved.
+* Copyright (c) 2014-2026, NVIDIA CORPORATION.  All rights reserved.
 *
 * Licensed under the Apache License, Version 2.0 (the "License");
 * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
 * See the License for the specific language governing permissions and
 * limitations under the License.
 *
-* SPDX-FileCopyrightText: Copyright (c) 2014-2025, NVIDIA CORPORATION.
+* SPDX-FileCopyrightText: Copyright (c) 2014-2026, NVIDIA CORPORATION.
 * SPDX-License-Identifier: Apache-2.0
 */
 
@@ -100,7 +100,8 @@ protected:
     uint32_t                         queryPoolSize = 0;
   };
 
-  bool provideTime(const PoolContainer& container, uint32_t idx, double& time) const;
+  bool provideTime(const PoolContainer& container, uint32_t idx, nvutils::ProfilerTimeline::GpuTimeRange& range) const;
+  double toMicroseconds(uint64_t timestamp) const;
 
   const GLuint* getPoolBegin(PoolContainer& container, uint32_t idx, uint32_t& idxInPool);
   const GLuint* getPoolEnd(const PoolContainer& container, uint32_t idx, uint32_t& idxInPool) const;
@@ -108,6 +109,8 @@ protected:
 
   nvutils::ProfilerTimeline*                 m_profilerTimeline{};
   nvutils::ProfilerTimeline::GpuTimeProvider m_timeProvider;
+  // timestamps are converted relative to the first one read, 0 before
+  mutable std::atomic<uint64_t> m_timestampBase = 0;
 
   PoolContainer      m_frame;
   PoolContainer      m_async;

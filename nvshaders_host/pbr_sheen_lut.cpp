@@ -48,7 +48,13 @@ nvvk::Image bakeCharlieSheenLut(nvvk::ResourceAllocator&         allocator,
   NVVK_DBG_NAME(lut.image);
   NVVK_DBG_NAME(lut.descriptor.imageView);
 
-  NVVK_CHECK(samplerPool.acquireSampler(lut.descriptor.sampler));
+  // Clamp to edge: a lookup at uv 0 or 1 must read the edge texel, not blend it with the opposite edge (REPEAT).
+  NVVK_CHECK(samplerPool.acquireSampler(lut.descriptor.sampler, {.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                                                 .magFilter    = VK_FILTER_LINEAR,
+                                                                 .minFilter    = VK_FILTER_LINEAR,
+                                                                 .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                                                 .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                                                 .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE}));
   NVVK_DBG_NAME(lut.descriptor.sampler);
 
   // nvvk::WriteSetContainer::append reads descriptor.imageLayout, so set it to GENERAL for the

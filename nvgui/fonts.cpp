@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,14 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cassert>
 #include <cstdint>
 #include <string>
 
 #include <imgui/imgui.h>
+#include <imgui/imgui_internal.h>  // ImGuiContextHook
 #include <roboto/roboto_mono.h>
 #include <roboto/roboto_regular.h>
 
@@ -36,6 +38,30 @@ ImFont* g_defaultFont   = nullptr;
 ImFont* g_iconicFont    = nullptr;
 ImFont* g_monospaceFont = nullptr;
 }  // namespace nvgui
+
+// The fonts belong to the atlas of the ImGui context that added them, forget
+// them when it shuts down so the next context adds its own.
+static void forgetFonts(ImGuiContext*, ImGuiContextHook*)
+{
+  nvgui::g_defaultFont   = nullptr;
+  nvgui::g_iconicFont    = nullptr;
+  nvgui::g_monospaceFont = nullptr;
+}
+
+static void forgetFontsOnShutdown()
+{
+  ImGuiContext* context = ImGui::GetCurrentContext();
+  assert(context && "fonts are added to the current ImGui context");
+  for(int i = 0; i < context->Hooks.Size; i++)
+  {
+    if(context->Hooks[i].Callback == forgetFonts)
+      return;
+  }
+  ImGuiContextHook hook;
+  hook.Type     = ImGuiContextHookType_Shutdown;
+  hook.Callback = forgetFonts;
+  ImGui::AddContextHook(context, &hook);
+}
 
 static ImFontConfig getDefaultConfig()
 {
@@ -74,6 +100,7 @@ void nvgui::addDefaultFont(float fontSize, bool appendIcons)
 {
   if(g_defaultFont == nullptr)
   {
+    forgetFontsOnShutdown();
     ImFontConfig fontConfig = getDefaultConfig();
     g_defaultFont           = ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(g_roboto_regular_compressed_data,
                                                                                    g_roboto_regular_compressed_size, fontSize, &fontConfig);
@@ -94,6 +121,7 @@ void nvgui::addMonospaceFont(float fontSize)
 {
   if(g_monospaceFont == nullptr)
   {
+    forgetFontsOnShutdown();
     ImFontConfig fontConfig = getDefaultConfig();
     g_monospaceFont         = ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(g_roboto_mono_compressed_data,
                                                                                    g_roboto_mono_compressed_size, fontSize, &fontConfig);

@@ -39,31 +39,33 @@ float3 ggxSample(float2 xi, float3 normal, float alpha)
   // compute half-vector in spherical coordinates
   float phi       = 2.0F * M_PI * xi.x;
   float cos_theta = sqrt((1.0F - xi.y) / (1.0F + (alpha * alpha - 1.0F) * xi.y));
-  float sin_theta = sqrt(1.0F - cos_theta * cos_theta);
+  // The ratio above can round to just over 1 at a tiny alpha, and sqrt of the negative would be NaN: a NaN half-vector
+  // fails the ndotl > 0 test below, so those samples were silently dropped and E fell from 1 to ~0.4 at roughness < 0.01.
+  cos_theta       = min(cos_theta, 1.0F);
+  float sin_theta = sqrt(max(1.0F - cos_theta * cos_theta, 0.0F));
 
   return float3(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
 }
 
-float geometrySchlickGgx(float ndotv, float roughness)
+// Smith masking of GGX for one direction (exact, not Schlick's approximation of it).
+float smithG1Ggx(float ndotx, float alpha)
 {
-  // note that we use a different k for IBL
-  float a = roughness;
-  float k = (a * a) / 2.0F;
-
-  float nom   = ndotv;
-  float denom = ndotv * (1.0F - k) + k;
-
-  return nom / denom;
+  const float a2 = alpha * alpha;
+  return 2.0F * ndotx / (ndotx + sqrt(a2 + (1.0F - a2) * ndotx * ndotx));
 }
 
+// The height-correlated Smith joint masking-shadowing function, G1 G2 / (G1 + G2 - G1 G2), which the glTF 2.0
+// specification (Appendix B) prints for the specular BRDF. The table therefore holds the albedo of that BRDF, so a
+// renderer that evaluates it can use the table for energy compensation (multiple scattering) as well.
 float geometrySmith(float3 normal, float3 view, float3 light, float roughness)
 {
-  float ndotv = max(dot(normal, view), 0.0F);
-  float ndotl = max(dot(normal, light), 0.0F);
-  float g1    = geometrySchlickGgx(ndotv, roughness);
-  float g2    = geometrySchlickGgx(ndotl, roughness);
+  const float alpha = roughness * roughness;
+  const float ndotv = max(dot(normal, view), 0.0F);
+  const float ndotl = max(dot(normal, light), 0.0F);
+  const float g1    = smithG1Ggx(ndotv, alpha);
+  const float g2    = smithG1Ggx(ndotl, alpha);
 
-  return g1 * g2;
+  return (g1 * g2) / max(g1 + g2 - g1 * g2, 1e-6F);
 }
 
 float2 integrateBrdf(float ndotv, float roughness)

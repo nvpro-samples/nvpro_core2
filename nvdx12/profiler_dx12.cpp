@@ -20,8 +20,10 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 
 #include <d3dx12.h>
+#include <nvutils/logger.hpp>
 
 #include "check_error.hpp"
 #include "debug_util.hpp"
@@ -62,20 +64,31 @@ void ProfilerGpuTimer::init(nvutils::ProfilerTimeline* profilerTimeline, ID3D12D
     m_writeImmediateSupport = static_cast<uint32_t>(options3.WriteBufferImmediateSupportFlags);
   }
 
-  m_timeProvider.apiName       = "DX12";
-  m_timeProvider.frameFunction = [&](nvutils::ProfilerTimeline::FrameSectionID sec, double& gpuTime) {
+  m_commandQueue  = commandQueue;
+  m_timestampBase = {};
+
+  m_timeProvider.apiName = "DX12";
+  // the sections execute on one queue, one clock
+  m_timeProvider.clockDomain       = uint64_t(this);
+  m_timeProvider.calibrateFunction = {};
+  if(calibrate())
+  {
+    m_timeProvider.clockDomain       = nvutils::ProfilerTimeline::GpuTimeProvider::CLOCK_DOMAIN_PROFILER;
+    m_timeProvider.calibrateFunction = [this]() { calibrate(); };
+  }
+  m_timeProvider.frameFunction = [&](nvutils::ProfilerTimeline::FrameSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     uint32_t idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_frame, idx, gpuTime, true);
+    return provideTime(m_frame, idx, range, true);
   };
-  m_timeProvider.asyncFunction = [&](nvutils::ProfilerTimeline::AsyncSectionID sec, double& gpuTime) {
+  m_timeProvider.asyncFunction = [&](nvutils::ProfilerTimeline::AsyncSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     std::lock_guard lock(m_asyncMutex);
     uint32_t        idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_async, idx, gpuTime, false);
+    return provideTime(m_async, idx, range, false);
   };
   // Not consumed: the timeline asks again while the section stays pending, and stops once it reported.
-  m_timeProvider.updateFunction = [&](nvutils::ProfilerTimeline::UpdateSectionID sec, double& gpuTime) {
+  m_timeProvider.updateFunction = [&](nvutils::ProfilerTimeline::UpdateSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& range) {
     uint32_t idx = nvutils::ProfilerTimeline::GpuTimeProvider::getTimerBaseIdx(sec);
-    return provideTime(m_update, idx, gpuTime, false);
+    return provideTime(m_update, idx, range, false);
   };
 
   resizePool(m_frame, PoolContainer::POOL_QUERY_COUNT);
@@ -95,6 +108,7 @@ void ProfilerGpuTimer::deinit()
   m_update = {};
 
   m_device           = nullptr;
+  m_commandQueue     = nullptr;
   m_profilerTimeline = nullptr;
 }
 
@@ -257,7 +271,55 @@ void ProfilerGpuTimer::cmdEnd(PoolContainer& container, ID3D12GraphicsCommandLis
   container.expectedTags[idxEnd / 2] = tag;
 }
 
-bool ProfilerGpuTimer::provideTime(PoolContainer& container, uint32_t idxBegin, double& gpuTime, bool consume)
+void ProfilerGpuTimer::toMicroseconds(uint64_t begin, uint64_t end, nvutils::ProfilerTimeline::GpuTimeRange& range)
+{
+  std::lock_guard lock(m_timestampBaseMutex);
+  // relative to a base, keeps the doubles small
+  if(!m_timestampBase.valid)
+  {
+    m_timestampBase = {begin, 0, true};
+  }
+  const double period = 1'000'000.0 / static_cast<double>(m_frequency);
+  range.begin = m_timestampBase.time + static_cast<double>(static_cast<int64_t>(begin - m_timestampBase.timestamp)) * period;
+  range.end = range.begin + static_cast<double>(static_cast<int64_t>(end - begin)) * period;
+}
+
+// The queue's clock read between two reads of the profiler clock, the tightest of a few tries.
+bool ProfilerGpuTimer::calibrate()
+{
+  if(m_commandQueue == nullptr || m_frequency == 0)
+  {
+    return false;
+  }
+  nvutils::ProfilerManager* profiler = m_profilerTimeline->getProfiler();
+
+  TimestampBase best;
+  double        bestWindow = std::numeric_limits<double>::max();
+  for(uint32_t i = 0; i < 3; i++)
+  {
+    uint64_t      gpuTimestamp = 0;
+    uint64_t      cpuTimestamp = 0;
+    const double  before       = profiler->getMicroseconds();
+    const HRESULT hr           = m_commandQueue->GetClockCalibration(&gpuTimestamp, &cpuTimestamp);
+    if(FAILED(hr))
+    {
+      LOGW("ID3D12CommandQueue::GetClockCalibration failed: %s\n", hresultToString(hr).c_str());
+      return false;
+    }
+    const double after = profiler->getMicroseconds();
+    if(after - before < bestWindow)
+    {
+      bestWindow = after - before;
+      best       = {gpuTimestamp, (before + after) * 0.5, true};
+    }
+  }
+
+  std::lock_guard lock(m_timestampBaseMutex);
+  m_timestampBase = best;
+  return true;
+}
+
+bool ProfilerGpuTimer::provideTime(PoolContainer& container, uint32_t idxBegin, nvutils::ProfilerTimeline::GpuTimeRange& range, bool consume)
 {
   if(idxBegin >= container.queryPoolSize)
   {
@@ -274,7 +336,7 @@ bool ProfilerGpuTimer::provideTime(PoolContainer& container, uint32_t idxBegin, 
   }
   if(expected == kNoTimestamps)
   {
-    gpuTime = 0.0;
+    range = {};
     return true;
   }
 
@@ -327,7 +389,7 @@ bool ProfilerGpuTimer::provideTime(PoolContainer& container, uint32_t idxBegin, 
     return false;  // resolve not completed yet (an older use's values, if any)
   }
 
-  gpuTime = static_cast<double>(t1 - t0) * 1'000'000.0 / static_cast<double>(m_frequency);
+  toMicroseconds(t0, t1, range);
   return true;
 }
 

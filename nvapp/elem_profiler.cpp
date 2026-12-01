@@ -317,10 +317,25 @@ void ElementProfiler::displayTableNode(const EntryNode& node, bool detailed, uin
   {
     for(int child_n = 0; child_n < static_cast<int>(node.child.size()); child_n++)
     {
+      ImGui::PushID(sameNameIndex(node.child, child_n));
       displayTableNode(node.child[child_n], detailed, defaultOpenLevels, depth + 1, gpuTotal, cpuTotal);
+      ImGui::PopID();
     }
     ImGui::TreePop();
   }
+}
+
+// Rows split by frameAccumulationSplit share a name, the count keeps their IDs
+// apart; unlike the position it stays when other rows come and go, and with it
+// the row's open state.
+int ElementProfiler::sameNameIndex(const std::vector<EntryNode>& rows, size_t index)
+{
+  int count = 0;
+  for(size_t i = 0; i < index; i++)
+  {
+    count += rows[i].name == rows[index].name ? 1 : 0;
+  }
+  return count;
 }
 
 void ElementProfiler::drawVsyncCheckbox()
@@ -412,19 +427,18 @@ void ElementProfiler::renderTable(View& view)
         }
         ImGui::TableHeadersRow();
 
-        for(const auto& node : m_frameNodes[i].child)
+        // the rows of the three lists are siblings, the list keeps their IDs apart
+        const std::vector<EntryNode>* lists[] = {&m_frameNodes[i].child, &m_updateNodes[i].child, &m_singleNodes[i].child};
+        for(int l = 0; l < 3; l++)
         {
-          displayTableNode(node, view.state->table.detailed, view.state->table.levels, 0);
-        }
-
-        for(const auto& node : m_updateNodes[i].child)
-        {
-          displayTableNode(node, view.state->table.detailed, view.state->table.levels, 0);
-        }
-
-        for(const auto& node : m_singleNodes[i].child)
-        {
-          displayTableNode(node, view.state->table.detailed, view.state->table.levels, 0);
+          ImGui::PushID(l);
+          for(size_t n = 0; n < lists[l]->size(); n++)
+          {
+            ImGui::PushID(sameNameIndex(*lists[l], n));
+            displayTableNode((*lists[l])[n], view.state->table.detailed, view.state->table.levels, 0);
+            ImGui::PopID();
+          }
+          ImGui::PopID();
         }
 
         ImGui::EndTable();

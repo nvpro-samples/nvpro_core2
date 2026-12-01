@@ -32,6 +32,7 @@ public:
   ~ProfilerGpuTimer();
 
   // `profilerTimeline` pointer is copied and must be kept alive during this class lifetime
+  // With VK_KHR_calibrated_timestamps enabled on `device` the GPU times are on the clock of the CPU times.
   void init(nvutils::ProfilerTimeline* profilerTimeline, VkDevice device, VkPhysicalDevice physicalDevice, int queueFamilyIndex, bool useLabels);
   void deinit();
 
@@ -137,7 +138,10 @@ protected:
     uint32_t                 queryPoolSize = 0;
   };
 
-  bool provideTime(const PoolContainer& container, uint32_t idx, double& time) const;
+  bool provideTime(const PoolContainer& container, uint32_t idx, nvutils::ProfilerTimeline::GpuTimeRange& range) const;
+  // both under one base, calibrate() may replace it on another thread
+  void toMicroseconds(uint64_t begin, uint64_t end, nvutils::ProfilerTimeline::GpuTimeRange& range) const;
+  bool calibrate();
 
   VkQueryPool getPool(PoolContainer& container, uint32_t idx, uint32_t& idxInPool);
   VkQueryPool getPool(const PoolContainer& container, uint32_t idx, uint32_t& idxInPool) const;
@@ -146,10 +150,23 @@ protected:
   nvutils::ProfilerTimeline*                 m_profilerTimeline{};
   nvutils::ProfilerTimeline::GpuTimeProvider m_timeProvider;
 
-  VkDevice m_device          = {VK_NULL_HANDLE};
-  bool     m_useLabels       = false;
-  float    m_frequency       = 1.0f;
-  uint64_t m_queueFamilyMask = ~0;
+  VkDevice m_device    = {VK_NULL_HANDLE};
+  bool     m_useLabels = false;
+  float    m_frequency = 1.0f;
+  // 64 - timestampValidBits
+  uint32_t m_timestampShift = 0;
+  // matches GPU and CPU times: when valid, the GPU `timestamp` corresponds to `time` in microseconds.
+  // Set on the first read, with `time` 0 at that timestamp, or by calibrate(), with `time` from
+  // ProfilerManager::getMicroseconds when the device clock was read. Each read moves it to its
+  // begin timestamp, so it follows the counter across its wrap.
+  struct TimestampBase
+  {
+    uint64_t timestamp = 0;
+    double   time      = 0;
+    bool     valid     = false;
+  };
+  mutable TimestampBase m_timestampBase;
+  mutable std::mutex    m_timestampBaseMutex;
 
   PoolContainer      m_frame;
   PoolContainer      m_async;
