@@ -67,25 +67,43 @@ using namespace glm;
 NVVK's BSDFs are based on [the glTF 2.0 specification](https://github.com/KhronosGroup/glTF) and
 [the NVIDIA MDL SDK's BSDF implementations](https://github.com/NVIDIA/MDL-SDK/blob/203d5140b1dee89de17b26e828c4333571878629/src/mdl/jit/libbsdf/libbsdf.cpp). 
 
-The largest divergence from the above is that NVVK's BSDF model uses a
-Fresnel term that depends only on the view and normal vectors, instead of the
-half vector. This allows it to compute weights for lobes independently, while
-BSDF code would normally need to sample a half vector for layer `i` to
-determine the Fresnel weight for layer `i+1`. This can result in slightly
-different glossy/diffuse blend weights (e.g. slightly differently shaped
-highlights on leather surfaces).
+The value of the BSDF for a pair of directions follows the glTF specification (Appendix B and the KHR_materials_*
+extensions): the Fresnel terms of the metal and dielectric lobes are Schlick at `V.H` (the half vector of the
+light direction), the clearcoat and sheen layer the base as the extensions write it, and the specular lobes use the
+GGX distribution with the height-correlated Smith masking-shadowing function (the form Appendix B prints on the
+`main` branch of the specification since January 2026; the published 2.0.1 text prints the separable one).
 
-All lobes are energy conserving (their integral over the sphere is at most 1)
-and probability distribution functions (PDFs) integrate to 1 (except for areas
-where the sampled direction results in an absorption event).
+The sampler picks one lobe at random with a probability equal to the lobe's weight, so a weight that depends on the
+light direction (the dielectric Fresnel) is applied after the direction is known: the lobe is scaled by the true
+value divided by the probability it was picked with (`dielectricLobeCorrection`). The expected value is the
+specification's, whatever the selection probability. `bsdfEvaluateAll()` visits every lobe instead.
 
-All lobes use single-scattering BSDFs. Multiple-scattering lobes are a
-potential future improvement.
+This can be checked numerically, on the CPU: the sum of the lobes (`bsdfEvaluateAll()`) equals a direct transcription of
+the specification, the sampler's albedo equals the integral of the evaluation, and the pdf is the density the sampler
+draws from.
 
-Most lobes use GGX normal distribution functions (NDFs) and the uncorrelated
-Smith shadowing-maskiung function, except for the diffuse lobe (Lambert BRDF)
-and the sheen lobe ([Conty and Kulla's "Charlie" sheen](https://blog.selfshadow.com/publications/s2017-shading-course/#course_content)
-and a V-cavity shadowing-masking function).
+Deliberate choices where the specification leaves room:
+* The dielectric's diffuse is coupled to its specular reflection so that no light is created (Kulla and Conty, see
+  `dielectricBaseCoupling`), when the host provides the GGX table at the light direction (`NVSHADERS_GGX_ALBEDO_LUT`) and
+  calls `pbrSetViewAlbedos`: the specification's fresnel_mix, with its Fresnel at the half vector, reflects up to 1.7
+  times the light a white dielectric receives at grazing views (Appendix B.3.6.3 says it "breaks energy conservation";
+  B.2.4 requires it of a physically accurate simulation). Without them the diffuse keeps the specification's formula.
+* Multiple scattering of the GGX lobes (metal, dielectric specular, clearcoat; Turquin's compensation,
+  `multiScatterFactor`) is applied when the caller provides the GGX albedos (`pbrSetViewAlbedos`). The specification
+  suggests it ("We suggest to incorporate multiple scattering whenever possible", Appendix B, Microfacet Surfaces; a
+  note, so informative), so it is optional: a caller that does not call `pbrSetViewAlbedos` gets exactly the
+  single-scattering result that Appendix B's formulas give (informative formulas, the specification's reference form).
+* `PbrMaterial.occlusion` is not used: the specification says a path tracer SHOULD ignore the occlusion texture
+  (on the `main` branch of the specification since October 2026, not in the published 2.0.1 text).
+* A dielectric inside a denser medium (`ior1 > ior2`) uses the exact Fresnel equation, because Schlick has no total
+  internal reflection and the specification notes it is poor for nested objects.
+
+Probability distribution functions (PDFs) integrate to 1, except for the share where the sampled direction results in
+an absorption event.
+
+Most lobes use GGX normal distribution functions (NDFs) and the height-correlated Smith masking-shadowing function,
+except for the diffuse lobes (Lambert) and the sheen lobe (the "Charlie" distribution and visibility of
+KHR_materials_sheen; it is sampled with a v-cavity density, see `brdf_sheen_eval`).
 
 -------------------------------------------------------------------------------------------------*/
 
@@ -262,16 +280,300 @@ bool isRetroreflectionLobe(int lobe)
   return lobe == LOBE_DIFFUSE_REFLECTION || lobe == LOBE_SPECULAR_REFLECTION || lobe == LOBE_METAL_REFLECTION;
 }
 
-// The Fresnel factor depends on the cosine between the view vector k1 and the
-// half vector, H = normalize(k1 + k2). But during sampling, we don't have k2
-// until we sample a microfacet. So instead, we approximate it.
-// For a mirror surface, we have H == N. For a perfectly diffuse surface, k2
-// is sampled in a cosine distribution around N, so H ~ normalize(k1 + N).
-// We ad-hoc interpolate between them using the roughness.
-float fresnelCosineApproximation(float VdotN, float roughness)
+// V.H of the reflection half vector H = normalize(k1 + k2). For k2 == -k1 there is no half vector: normalize gives
+// NaN, and multiplying the zero BSDF of a pair that the lobe already rejected by it would turn it into NaN. 0 there.
+float reflectionVdotH(float3 k1, float3 k2)
 {
-  return lerp(VdotN, sqrt(0.5F + 0.5F * VdotN), sqrt(roughness));
+  const float3 h  = k1 + k2;
+  const float  hh = dot(h, h);
+  return hh > 1e-12F ? dot(k1, h) / sqrt(hh) : 0.0F;
 }
+
+// glTF 2.0 Appendix B: the dielectric is fresnel_mix(ior, base = diffuse, layer = specular), with the
+// Schlick Fresnel F = f0 + (1 - f0) (1 - |V.H|)^5, evaluated at the half vector H of the light direction.
+// With KHR_materials_specular, f0 = min(f0(ior) * specularColor, 1) * specular and f90 = specular
+// (the same terms as the Khronos punctual evaluator in pbr_direct_eval.h.slang).
+//
+// KHR_materials_iridescence replaces it by mix(F, F_iridescent, iridescence), where F_iridescent is the
+// thin film's Fresnel at the viewing angle (the angle to the normal, so it does not depend on the light
+// direction, unlike F). thin_film_factor is the full reflectance of film and substrate, not a tint.
+float3 dielectricFresnel(PbrMaterial mat, float VdotH, float VdotN)
+{
+  float3 f;
+  if(mat.ior1 > mat.ior2)
+  {
+    // Inside a denser medium (a ray in glass, KHR_materials_volume): Schlick has no total internal
+    // reflection and is only good for an ior ratio in [1.2, 2.2], as the glTF specification itself notes
+    // for nested objects. The exact Fresnel equation is used here, so glass keeps its bright edges.
+    f = float3(mat.specular * ior_fresnel(mat.ior2 / mat.ior1, clamp(abs(VdotH), 0.0F, 1.0F)));
+  }
+  else
+  {
+    f = schlickFresnel(khronosDielectricF0(mat) * mat.specular, float3(mat.specular), clamp(abs(VdotH), 0.0F, 1.0F));
+  }
+  if(mat.iridescence > 0.0F)
+  {
+    const float3 fi =
+        thin_film_factor(mat.iridescenceThickness, mat.iridescenceIor, mat.ior2, mat.ior1, clamp(abs(VdotN), 0.0F, 1.0F));
+    f = lerp(f, fi, mat.iridescence);
+  }
+  return f;
+}
+
+// Probability of picking the dielectric specular lobe. It is only a sampling weight: the Fresnel of
+// the light direction that was actually sampled is applied afterwards (dielectricLobeCorrection), so
+// this one just has to be close to it. The mirror estimate (H == N) keeps the correction small at
+// grazing angles, where the real Fresnel is highest.
+float dielectricSelectionWeight(PbrMaterial mat, float VdotN)
+{
+  const float3 f = dielectricFresnel(mat, VdotN, VdotN);
+  return (f.x + f.y + f.z) * (1.0F / 3.0F);
+}
+
+// The same factor for a lobe of the dielectric's base: (1 - max F(VdotH)) / (1 - p). The base of
+// fresnel_mix is mix(diffuse, transmission BTDF, transmission) (KHR_materials_transmission; the diffuse BTDF of
+// KHR_materials_diffuse_transmission is in it too), so every base lobe gets it. `VdotH` is the angle F is evaluated at:
+// the half vector of the light for the diffuse reflection (dielectricLobeCorrection), the view angle for the lobes
+// that transmit (dielectricTransmissionCorrection).
+float dielectricBaseCorrection(PbrMaterial mat, float VdotH, float VdotN)
+{
+  if(mat.specular <= 0.0F)
+    return 1.0F;
+  const float  p = dielectricSelectionWeight(mat, VdotN);
+  const float3 f = dielectricFresnel(mat, VdotH, VdotN);
+  return p < 1.0F - 1e-5F ? (1.0F - max(f.x, max(f.y, f.z))) / (1.0F - p) : 1.0F;
+}
+
+// Multiple scattering. The single-scattering GGX of Appendix B loses the light that bounces between the
+// microfacets more than once, so a rough specular lobe is too dark. The specification suggests to add it back
+// "whenever possible" (Appendix B, Microfacet Surfaces: Heitz et al. 2016, or an approximation such as Kulla and
+// Conty 2017 or Turquin 2019), and this is done for every GGX lobe (metal, dielectric specular, clearcoat).
+// Turquin's compensation scales the lobe by
+//     1 + F0 * (1 / E - 1)
+// where E is the directional albedo of the single-scattering BRDF with F = 1 at the view direction, read from the GGX
+// table by the caller (`pbrSetViewAlbedos`), and F0 the lobe's reflectance at normal incidence. For F0 = 1 the
+// compensated lobe reflects exactly all the light (white furnace). A caller that does not provide E (not positive: a
+// table value never is 0) gets the single-scattering result of the specification.
+float3 multiScatterFactor(float albedoView, float3 f0)
+{
+  if(albedoView <= 0.0F)
+    return float3(1.0F);
+  const float e = clamp(albedoView, 0.05F, 1.0F);
+  return float3(1.0F) + f0 * (1.0F / e - 1.0F);
+}
+
+// ---- Coupling of the dielectric's diffuse to its specular (Kulla and Conty 2017) ----
+// The specification's fresnel_mix weights the diffuse base by 1 - F(V.H) and the specular by F(V.H). That sum is not
+// 1 for every pair of directions, and the albedo of the dielectric is 1 + F(V.N) - <F(V.H)> at roughness 0: up to 1.7
+// for a white dielectric at a grazing view (the specification says so itself, Appendix B.3.6.3). With E(mu) the
+// directional albedo of the specular lobe, Fresnel and multiple scattering included, the diffuse of Kulla and Conty
+// (Revisiting Physically Based Shading at Imageworks, SIGGRAPH 2017) is
+//     f_diffuse = baseColor / pi * (1 - E(V)) (1 - E(L)) / (1 - E_avg),    E_avg = 2 int E(mu) mu dmu
+// symmetric in V and L, so reciprocal, and with the albedo exactly 1 - E(V): specular plus diffuse reflect all the light
+// of a white dielectric.
+//
+// E comes from the GGX table's two channels, S = A + B (the albedo with a Fresnel of 1) and W = B (the part that Schlick's
+// (1 - V.H)^5 term carries): E = (f0 (S - W) + f90 W) (1 + f0 (1 / S - 1)), the last factor being `multiScatterFactor`.
+// E_avg depends on the roughness alone: degree 6 fits of the averages of S and W replace a table, the multiple scattering
+// factor taken at the average S (the one approximation, within 1e-3 in the furnace of the BSDF tests).
+// The view's half, (1 - E(V)) / (1 - E_avg), is the same for every light of a hit: `pbrSetViewAlbedos` computes it
+// once (`PbrMaterial.diffuseViewHalf`). The light's half, 1 - E(L), is one table read per evaluation, and the table is
+// the host's: the host shader defines, before including this file,
+//     #define NVSHADERS_GGX_ALBEDO_LUT(mu, perceptualRoughness) ggxLut.SampleLevel(float2(mu, 1.0F - perceptualRoughness), 0.0F).rg
+// with `ggxLut` declared before the include. Without the hook, or where the table has no Fresnel for the lobe (a thin
+// film, the denser side of an interface), the diffuse keeps the specification's fresnel_mix.
+
+// The average over the view, 2 int mu S(mu) dmu and 2 int mu W(mu) dmu, of the two channels of the GGX table (Smith
+// height-correlated GGX): a degree 6 polynomial of the perceptual roughness each, within 2.1e-4.
+float ggxAverageS(float r)
+{
+  return 1.0F + r * (-0.00089F + r * (0.01938F + r * (-0.39023F + r * (-2.90581F + r * (4.24539F + r * -1.55876F)))));
+}
+float ggxAverageW(float r)
+{
+  return 0.04745F + r * (0.01333F + r * (-0.10274F + r * (-0.74968F + r * (2.25638F + r * (-2.1912F + r * 0.72941F)))));
+}
+
+// E of the dielectric's specular lobe, Fresnel and multiple scattering included, from the table values sw = (S, W) and
+// the lobe's f0 (its largest channel: E grows with f0) and f90.
+float dielectricSpecularAlbedo(float f0, float f90, float2 sw)
+{
+  return (f0 * (sw.x - sw.y) + f90 * sw.y) * (1.0F + f0 * (1.0F / max(sw.x, 1e-3F) - 1.0F));
+}
+
+// The view's half of the coupling, (1 - E(V)) / (1 - E_avg), for the table's (S, W) at the view
+float dielectricDiffuseViewHalf(float f0, float f90, float perceptualRoughness, float2 sw)
+{
+  const float eAvg = dielectricSpecularAlbedo(f0, f90, float2(ggxAverageS(perceptualRoughness), ggxAverageW(perceptualRoughness)));
+  return max(1.0F - dielectricSpecularAlbedo(f0, f90, sw), 0.0F) / max(1.0F - eAvg, 1e-4F);
+}
+
+// The GGX table's values at the view, for `pbrSetViewAlbedos`: E = A + B and B of the base specular, and the view's half of
+// the diffuse coupling. `ab` is the table's (A, B) at (N.V, perceptual roughness). Takes no texture, so the tests call it too.
+void pbrSetGgxViewAlbedo(NVSHADERS_INOUT_TYPE(PbrMaterial) mat, float2 ab)
+{
+  mat.ggxAlbedoView = ab.x + ab.y;
+  mat.ggxBView      = ab.y;
+#ifdef NVSHADERS_GGX_ALBEDO_LUT
+  // Schlick's Fresnel only: a thin film or the denser side of an interface has another one, the table does not know it
+  if(mat.specular > 0.0F && mat.iridescence <= 0.0F && mat.ior1 <= mat.ior2)
+  {
+    const float3 f0 = khronosDielectricF0(mat) * mat.specular;  // specularColor included
+    const float  r  = sqrt(0.5F * (mat.roughness.x + mat.roughness.y));
+    mat.diffuseViewHalf = dielectricDiffuseViewHalf(max(f0.x, max(f0.y, f0.z)), mat.specular, r, float2(ab.x + ab.y, ab.y));
+  }
+#endif
+}
+
+// The coupling's weight of the base for the light direction k2, divided by the probability 1 - p of having picked the base:
+// (1 - E(V)) / (1 - E_avg) (1 - E(L)) / (1 - p). Negative where the diffuse keeps fresnel_mix.
+float dielectricBaseCoupling(PbrMaterial mat, float3 k1, float3 k2)
+{
+#ifdef NVSHADERS_GGX_ALBEDO_LUT
+  if(mat.diffuseViewHalf < 0.0F || mat.specular <= 0.0F)
+    return -1.0F;
+  const float p = dielectricSelectionWeight(mat, clamp(abs(dot(k1, mat.N)), 0.0F, 1.0F));
+  if(p >= 1.0F - 1e-5F)
+    return 1.0F;
+  const float3 f0 = khronosDielectricF0(mat) * mat.specular;
+  const float  r  = sqrt(0.5F * (mat.roughness.x + mat.roughness.y));
+  const float2 ab = NVSHADERS_GGX_ALBEDO_LUT(clamp(abs(dot(k2, mat.N)), 0.0F, 1.0F), r);
+  const float  eL = dielectricSpecularAlbedo(max(f0.x, max(f0.y, f0.z)), mat.specular, float2(ab.x + ab.y, ab.y));
+  return mat.diffuseViewHalf * max(1.0F - eL, 0.0F) / (1.0F - p);
+#else
+  return -1.0F;
+#endif
+}
+
+// Factor to apply to a sampled or evaluated dielectric lobe so the BSDF uses the Fresnel of the half
+// vector of this (k1, k2) pair, as glTF's fresnel_mix does:
+//   specular lobe: F(VdotH) / p        diffuse lobe: (1 - max(F(VdotH))) / (1 - p)
+// where p = dielectricSelectionWeight(). Picking a lobe with probability p and scaling it by these
+// factors gives the expected value  F * specular + (1 - max(F)) * diffuse  for every light direction.
+// KHR_materials_specular weights the base by the largest Fresnel component, not by each channel, so a
+// colored specular cannot tint the diffuse with the inverse color.
+float3 dielectricLobeCorrection(PbrMaterial mat, float3 k1, float3 k2, bool specularLobe)
+{
+  if(mat.specular <= 0.0F)
+    return float3(1.0F);
+  const float VdotN = dot(k1, mat.N);
+  const float VdotH = reflectionVdotH(k1, k2);
+  if(specularLobe)
+  {
+    const float p = dielectricSelectionWeight(mat, VdotN);
+    // The multiple scattering of the specular lobe, with the F0 of the layer (specularColor and specular included)
+    return p > 1e-5F ? dielectricFresnel(mat, VdotH, VdotN) / p
+                           * multiScatterFactor(mat.ggxAlbedoView, khronosDielectricF0(mat) * mat.specular) :
+                       float3(1.0F);
+  }
+  // (not inside a denser medium, where the exact Fresnel equation is used, nor with a thin film: Schlick's model only)
+  const float coupling = dielectricBaseCoupling(mat, k1, k2);
+  if(coupling >= 0.0F)
+    return float3(coupling);
+  return float3(dielectricBaseCorrection(mat, VdotH, VdotN));
+}
+
+// The base lobes that transmit light: the diffuse BTDF of KHR_materials_diffuse_transmission ("the specular reflection
+// BSDF and Fresnel weighting are not affected") and the specular BTDF of KHR_materials_transmission. Both are in the
+// base of the dielectric's fresnel_mix, so they carry the base weight 1 - max F.
+// The specification does not say which angle F takes for a lobe that goes through the surface (the specular layer is
+// a reflection, it has no half vector there), and the reflection Fresnel of a light behind the surface approaches 1,
+// which would erase the transmission. The glTF Sample Renderer weights both transmission lobes with 1 - F at the view
+// angle (pbr.frag, `transmittance`), and so does this. The weight does not depend on the light direction:
+// (1 - max F(V.N)) / (1 - p), which is exactly 1 for a white specular color without iridescence, where p is F(V.N).
+// The base weight stays the scalar 1 - max F of KHR_materials_specular (the Sample Renderer takes 1 - F per channel);
+// the two agree unless the specular color or the iridescence makes F differ between the channels.
+float dielectricTransmissionCorrection(PbrMaterial mat, float VdotN)
+{
+  return dielectricBaseCorrection(mat, VdotN, VdotN);
+}
+
+// glTF 2.0 Appendix B conductor_fresnel: the metal BRDF is tinted by Schlick's Fresnel with
+// f0 = baseColor, at the half vector.
+//
+// KHR_materials_iridescence: mix(conductor_fresnel, iridescent_fresnel, iridescence). The thin film is
+// evaluated at the viewing angle, over a substrate whose ior comes from f0 (ior = (1 + sqrt(f0)) /
+// (1 - sqrt(f0)), per channel), as the extension describes.
+float3 metalLobeTint(PbrMaterial mat, float3 k1, float3 k2)
+{
+  float3 f = schlickFresnel(mat.baseColor, float3(1.0F), clamp(reflectionVdotH(k1, k2), 0.0F, 1.0F));
+  if(mat.iridescence > 0.0F)
+  {
+    const float  cosV  = clamp(abs(dot(k1, mat.N)), 0.0F, 1.0F);
+    const float3 sqrtF = sqrt(clamp(mat.baseColor, float3(0.0F), float3(0.9999F)));
+    const float3 ior   = (float3(1.0F) + sqrtF) / (float3(1.0F) - sqrtF);
+    const float3 fi = float3(thin_film_factor(mat.iridescenceThickness, mat.iridescenceIor, ior.x, mat.ior1, cosV).x,
+                             thin_film_factor(mat.iridescenceThickness, mat.iridescenceIor, ior.y, mat.ior1, cosV).y,
+                             thin_film_factor(mat.iridescenceThickness, mat.iridescenceIor, ior.z, mat.ior1, cosV).z);
+    f               = lerp(f, fi, mat.iridescence);
+  }
+  return f * multiScatterFactor(mat.ggxAlbedoView, mat.baseColor);
+}
+
+// KHR_materials_sheen layers the sheen over the base with the albedo-scaling technique of Conty and Kulla:
+//   sheen_material = sheenColor * sheen_brdf + material * (1 - max3(sheenColor) * E(V.N))
+// (the extension allows the V.N-only form). E is the directional albedo of the Charlie sheen: the caller
+// reads it from the baked LUT (`albedoSheenScalingLUT`) into `mat.sheenAlbedoView`. A caller without the LUT
+// leaves it not positive (like the GGX albedos, so a zeroed field is "not provided" too) and gets a fit of that
+// LUT, good to a few percent.
+float sheenAlbedo(PbrMaterial mat, float VdotN)
+{
+  if(mat.sheenAlbedoView > 0.0F)
+    return mat.sheenAlbedoView;
+  const float r = max(mat.sheenRoughness, 0.05F);
+  return min(0.9F * exp(-1.7F * clamp(abs(VdotN), 0.0F, 1.0F) / pow(r, 0.8F)), 1.0F);
+}
+
+// Probability of picking the sheen lobe. It equals the share of the energy the sheen takes, so the base
+// lobes (picked with the rest) already carry the albedo scaling: they need no correction. The sheen lobe
+// is divided by this probability instead.
+float sheenSelectionWeight(PbrMaterial mat, float VdotN)
+{
+  const float m = max(mat.sheenColor.x, max(mat.sheenColor.y, mat.sheenColor.z));
+  return clamp(m * sheenAlbedo(mat, VdotN), 0.0F, 0.999F);
+}
+
+#ifdef __SLANG__
+/*-------------------------------------------------------------------------------------------------
+# Function `pbrSetViewAlbedos`
+> Fills the directional albedos E(V) the BSDF takes from tables (the GGX table and the sheen table), for the
+> viewing direction `V` (pointing away from the surface). Nothing in nvshaders calls it: the host shader does, once
+> per hit, before `bsdfEvaluate*` / `bsdfSample`.
+
+- `mat.ggxAlbedoView`, `mat.ggxAlbedoCoatView`: E of the GGX BRDF with F = 1, from the split-sum table baked with
+  `hdr_integrate_brdf.slang` (A + B), for the multiple scattering of the metal and dielectric specular lobes (base
+  roughness, view angle to the shading normal) and of the clearcoat (its roughness, view angle to the clearcoat normal).
+  Each is only read when the matching lobe exists.
+- `mat.sheenAlbedoView`: E of the Charlie sheen, from the table baked with `hdr_charlie_brdf_lut.slang`
+  (see `albedoSheenScalingLUT`), for the albedo scaling of KHR_materials_sheen. Only read when the
+  material has a sheen color.
+
+Without this call the fields keep their "not provided" value (not positive): single scattering only, and a
+fit of the sheen table.
+-------------------------------------------------------------------------------------------------*/
+void pbrSetViewAlbedos(NVSHADERS_INOUT_TYPE(PbrMaterial) mat, float3 V, Sampler2D ggxLut, Sampler2D sheenLut)
+{
+  const float VdotN = clamp(abs(dot(V, mat.N)), 0.0F, 1.0F);
+  // E = A + B of the table at (N.V, perceptual roughness); mat.roughness is alpha
+  if(mat.metallic > 0.0F || mat.specular > 0.0F)
+  {
+    const float  perceptualRoughness = sqrt(0.5F * (mat.roughness.x + mat.roughness.y));
+    const float2 uv                  = clamp(float2(VdotN, 1.0F - perceptualRoughness), float2(0.0F), float2(1.0F));
+    const float2 ab                  = ggxLut.SampleLevel(uv, 0.0F).rg;
+    pbrSetGgxViewAlbedo(mat, ab);
+  }
+  if(mat.clearcoat > 0.0F)
+  {
+    const float2 uv = clamp(float2(abs(dot(V, mat.Nc)), 1.0F - mat.clearcoatRoughness), float2(0.0F), float2(1.0F));
+    const float2 ab = ggxLut.SampleLevel(uv, 0.0F).rg;
+    mat.ggxAlbedoCoatView = ab.x + ab.y;
+  }
+  if(any(mat.sheenColor > float3(0.0F)))
+  {
+    mat.sheenAlbedoView = albedoSheenScalingLUT(sheenLut, VdotN, mat.sheenRoughness);
+  }
+}
+#endif
 
 /*-------------------------------------------------------------------------------------------------
 # Function `computeLobeWeights`
@@ -280,21 +582,24 @@ float fresnelCosineApproximation(float VdotN, float roughness)
 Returns an array which can be indexed using the `LOBE_*` defines. This can be
 used to perform your own lobe sampling.
 
-Note that `tint` will be changed if the material has iridescence! (It's
-convenient to compute the iridescence factor here.) This means you should avoid
-passing a material parameter to the `tint` field. Make a temporary instead:
+`tint` is the base color the base lobes use; it is returned unchanged (the iridescent Fresnel is
+applied with the dielectric correction, see dielectricLobeCorrection). Pass a temporary:
 ```glsl
 float3 tint = mat.baseColor;
-float[LOBE_COUNT] weights = computeLobeWeights(mat, dot(k1, mat.N), tint);
+float[LOBE_COUNT] weights = computeLobeWeights(mat, dot(k1, mat.N), dot(k1, mat.Nc), tint);
 ```
 -------------------------------------------------------------------------------------------------*/
-ARRAY_TYPE(float, LOBE_COUNT, ) computeLobeWeights(PbrMaterial mat, float VdotN, NVSHADERS_INOUT_TYPE(float3) tint)
+ARRAY_TYPE(float, LOBE_COUNT, )
+computeLobeWeights(PbrMaterial mat, float VdotN, float VdotNc, NVSHADERS_INOUT_TYPE(float3) tint)
 {
+  // KHR_materials_clearcoat: coated = mix(material, clearcoat_brdf, clearcoat * clearcoat_fresnel), with
+  // clearcoat_fresnel = 0.04 + (1 - 0.04) * (1 - |V.Nc|)^5. The coat's ior is fixed to 1.5 (f0 = 0.04) and
+  // does not depend on the base layer, and the angle is the exact one between the view and the coat
+  // normal: no per-direction term, no roughness estimate.
   float frCoat = 0.0F;
   if(mat.clearcoat > 0.0f)
   {
-    float frCosineClearcoat = fresnelCosineApproximation(VdotN, mat.clearcoatRoughness);
-    frCoat                  = mat.clearcoat * ior_fresnel(1.5f / mat.ior1, frCosineClearcoat);
+    frCoat = mat.clearcoat * schlickFresnel(0.04F, 1.0F, clamp(abs(VdotNc), 0.0F, 1.0F));
   }
 
   // This Fresnel value defines the weighting between dielectric specular reflection and
@@ -302,39 +607,24 @@ ARRAY_TYPE(float, LOBE_COUNT, ) computeLobeWeights(PbrMaterial mat, float VdotN,
   float frDielectric = 0;
   if(mat.specular > 0)
   {
-    float frCosineDielectric = fresnelCosineApproximation(VdotN, (mat.roughness.x + mat.roughness.y) * 0.5F);
-    frDielectric             = ior_fresnel(mat.ior2 / mat.ior1, frCosineDielectric);
-    frDielectric *= mat.specular;
-  }
-
-  // Estimate the iridescence Fresnel factor with the angle to the normal, and
-  // blend it in. That's good enough for specular reflections.
-  if(mat.iridescence > 0.0f)
-  {
-    // When there is iridescence enabled, use the maximum of the estimated iridescence factor. (Estimated with VdotN, no half-vector H here.)
-    // With the thinfilm decision this handles the mix between non-iridescence and iridescence strength automatically.
-    float3 frIridescence = thin_film_factor(mat.iridescenceThickness, mat.iridescenceIor, mat.ior2, mat.ior1, VdotN);
-    frDielectric = lerp(frDielectric, max(frIridescence.x, max(frIridescence.y, frIridescence.z)), mat.iridescence);
-    // Modulate the dielectric base lobe (diffuse, transmission) colors by the inverse of the iridescence factor,
-    // though use the maximum component to not actually generate inverse colors.
-    tint = mix_rgb(tint, mat.specularColor, frIridescence * mat.iridescence);
+    frDielectric = dielectricSelectionWeight(mat, VdotN);
   }
 
   float sheen = 0.0f;
   if((mat.sheenColor.r != 0.0F || mat.sheenColor.g != 0.0F || mat.sheenColor.b != 0.0F))
   {
-    sheen = pow(1.0f - abs(VdotN), mat.sheenRoughness);  // * luminance(mat.sheenColor);
-    sheen = sheen / (sheen + 0.5F);
+    sheen = sheenSelectionWeight(mat, VdotN);
   }
 
   /*
   Our model consists of 6 layers. Each layer handles a fraction
   of light that didn't hit any layers above it:
 
-    - Clearcoat       : clearcoat * schlickFresnel(1.5, VdotN)
-    - Sheen           : sheen
+    - Clearcoat       : clearcoat * schlickFresnel(0.04, 1, |V.Nc|)   (the coat's ior is fixed to 1.5)
+    - Sheen           : max3(sheenColor) * E(V.N)
     - Metal           : metallic
-    - Specular        : specular * schlickFresnel(ior, VdotN)
+    - Specular        : specular * F(ior, V.N)   (a selection weight: the Fresnel of each direction is applied
+                        afterwards, see dielectricLobeCorrection)
     - Transmission    : transmission }
     - Diffuse         : 1.0          } These two are technically parallel layers
   */
@@ -353,7 +643,7 @@ ARRAY_TYPE(float, LOBE_COUNT, ) computeLobeWeights(PbrMaterial mat, float VdotN,
   weightLobe[LOBE_CLEARCOAT_REFLECTION] = frCoat;  // BRDF clearcoat reflection (GGX-Smith)
   weightBase *= 1.0f - frCoat;
 
-  weightLobe[LOBE_SHEEN_REFLECTION] = weightBase * sheen;  // BRDF sheen reflection (Lambert)
+  weightLobe[LOBE_SHEEN_REFLECTION] = weightBase * sheen;  // BRDF sheen reflection (Charlie)
   weightBase *= 1.0f - sheen;
 
   weightLobe[LOBE_METAL_REFLECTION] = weightBase * mat.metallic;  // BRDF metal (GGX-Smith)
@@ -371,14 +661,20 @@ ARRAY_TYPE(float, LOBE_COUNT, ) computeLobeWeights(PbrMaterial mat, float VdotN,
   return weightLobe;
 }
 
+// Same, for a caller that has only V.N: the clearcoat normal is taken to be the shading normal.
+ARRAY_TYPE(float, LOBE_COUNT, ) computeLobeWeights(PbrMaterial mat, float VdotN, NVSHADERS_INOUT_TYPE(float3) tint)
+{
+  return computeLobeWeights(mat, VdotN, VdotN, tint);
+}
+
 /*-------------------------------------------------------------------------------------------------
 # Function `findLobe`
 > Calculates the weights of the individual lobes inside the standard PBR material
 > and randomly selects one.
 -------------------------------------------------------------------------------------------------*/
-int findLobe(PbrMaterial mat, float VdotN, float rndVal, NVSHADERS_INOUT_TYPE(float3) tint)
+int findLobe(PbrMaterial mat, float VdotN, float VdotNc, float rndVal, NVSHADERS_INOUT_TYPE(float3) tint)
 {
-  ARRAY_TYPE(float, LOBE_COUNT, weightLobe) = computeLobeWeights(mat, VdotN, tint);
+  ARRAY_TYPE(float, LOBE_COUNT, weightLobe) = computeLobeWeights(mat, VdotN, VdotNc, tint);
 
   int   lobe   = LOBE_COUNT;
   float weight = 0.0f;
@@ -394,6 +690,30 @@ int findLobe(PbrMaterial mat, float VdotN, float rndVal, NVSHADERS_INOUT_TYPE(fl
   }
 
   return lobe;
+}
+
+// Same, for a caller that has only V.N (the clearcoat normal is taken to be the shading normal).
+int findLobe(PbrMaterial mat, float VdotN, float rndVal, NVSHADERS_INOUT_TYPE(float3) tint)
+{
+  return findLobe(mat, VdotN, VdotN, rndVal, tint);
+}
+
+// The shading frame of the clearcoat: its normal is `mat.Nc`, and the tangent and bitangent are the base ones
+// made orthogonal to it. The GGX code reads the half vector in the (T, B, N) frame, so with a clearcoat normal
+// texture (Nc != N) a frame that is not orthonormal around Nc gives a wrong D and G (and a pdf that does not
+// integrate to 1). Evaluation and sampling both use this one function.
+void useClearcoatFrame(inout PbrMaterial mat)
+{
+  mat.N         = mat.Nc;
+  float3      t = mat.T - mat.N * dot(mat.T, mat.N);
+  const float l = length(t);
+  if(l < 1e-4F)
+  {
+    orthonormalBasis(mat.N, mat.T, mat.B);  // the tangent is (nearly) along Nc: any frame will do, the lobe is isotropic
+    return;
+  }
+  mat.T = t / l;
+  mat.B = cross(mat.N, mat.T);
 }
 
 // Evaluates a diffuse lobe.
@@ -475,12 +795,12 @@ void brdf_diffuse_transmission_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data,
 }
 
 
-// Evaluates a reflective lobe with a GGX NDF and an uncorrelated Smith
+// Evaluates a reflective lobe with a GGX NDF and a height-correlated Smith
 // scattering-masking function.
-void brdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, const int lobe, float3 tint)
+void brdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
 {
   const float nk1 = abs(dot(data.k1, mat.N));
-  const float nk2 = abs(dot(data.k2, mat.N));
+  const float nk2 = dot(data.k2, mat.N);
 
   // compute_half_vector() for scatter_reflect.
   const float3 h = normalize(data.k1 + data.k2);
@@ -490,8 +810,10 @@ void brdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
   const float k1h = dot(data.k1, h);
   const float k2h = dot(data.k2, h);
 
+  // A BRDF reflects: a light below the surface (nk2 <= 0) receives nothing from it. With the abs() of the
+  // MDL original, a light on the far side of a thin or diffuse-transmissive surface lit the specular lobes.
   // nk1 and nh must not be 0.0f or state.pdf == NaN.
-  if(nk1 <= 0.0f || nh <= 0.0f || k1h < 0.0f || k2h < 0.0f)
+  if(nk1 <= 0.0f || nk2 <= 0.0f || nh <= 0.0f || k1h < 0.0f || k2h < 0.0f)
   {
     data.pdf         = 0.0f;
     data.bsdf_glossy = float3(0.0f);
@@ -503,10 +825,9 @@ void brdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
 
   data.pdf = hvd_ggx_eval(1.0f / mat.roughness, h0);
   float G1;
-  float G2;
 
   float G12;
-  G12 = ggx_smith_shadow_mask(G1, G2, float3(dot(mat.T, data.k1), dot(mat.B, data.k1), nk1),
+  G12 = ggx_smith_shadow_mask(G1, float3(dot(mat.T, data.k1), dot(mat.B, data.k1), nk1),
                               float3(dot(mat.T, data.k2), dot(mat.B, data.k2), nk2), mat.roughness);
 
   data.pdf *= 0.25f / (nk1 * nh);
@@ -515,29 +836,13 @@ void brdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
 
   data.pdf *= G1;
 
-  if(mat.iridescence > 0.0f)
-  {
-    const float3 factor = thin_film_factor(mat.iridescenceThickness, mat.iridescenceIor, mat.ior2, mat.ior1, k1h);
-
-    switch(lobe)
-    {
-      case LOBE_SPECULAR_REFLECTION:
-        tint *= lerp(float3(1.f), factor, mat.iridescence);
-        break;
-
-      case LOBE_METAL_REFLECTION:
-        tint = mix_rgb(tint, mat.specularColor, factor * mat.iridescence);
-        break;
-    }
-  }
-
-  // eval output: (glossy part of the) bsdf * dot(k2, normal)
-  data.bsdf_glossy = bsdf * tint;
+  // eval output: (glossy part of the) bsdf * dot(k2, normal). The Fresnel of the lobe is the caller's.
+  data.bsdf_glossy = bsdf;
 }
 
-// Samples a reflective lobe with a GGX NDF and an uncorrelated Smith
+// Samples a reflective lobe with a GGX NDF and a height-correlated Smith
 // scattering-masking function.
-void brdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat, const int lobe, float3 tint)
+void brdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
 {
   // When the sampling returns eventType = BSDF_EVENT_ABSORB, the path ends inside the ray generation program.
   // Make sure the returned values are valid numbers when manipulating the PRD.
@@ -586,9 +891,8 @@ void brdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMateria
   const float k2h = abs(dot(data.k2, h));
 
   float G1;
-  float G2;
 
-  float G12 = ggx_smith_shadow_mask(G1, G2, k10, float3(dot(data.k2, mat.T), dot(data.k2, mat.B), nk2), mat.roughness);
+  float G12 = ggx_smith_shadow_mask(G1, k10, float3(dot(data.k2, mat.T), dot(data.k2, mat.B), nk2), mat.roughness);
 
   if(G12 <= 0.0f)
   {
@@ -596,30 +900,12 @@ void brdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMateria
     return;
   }
 
-  data.bsdf_over_pdf = float3(G2);
+  data.bsdf_over_pdf = float3(G12 / G1);  // joint masking-shadowing over the visible-normal pdf's G1
   data.event_type    = BSDF_EVENT_GLOSSY_REFLECTION;
 
   // Compute pdf
   data.pdf = hvd_ggx_eval(1.0f / mat.roughness, h0) * G1;
   data.pdf *= 0.25f / (nk1 * h0.z);
-
-  if(mat.iridescence > 0.0f)
-  {
-    const float3 factor = thin_film_factor(mat.iridescenceThickness, mat.iridescenceIor, mat.ior2, mat.ior1, kh);
-
-    switch(lobe)
-    {
-      case LOBE_SPECULAR_REFLECTION:
-        tint *= lerp(float3(1.f), factor, mat.iridescence);
-        break;
-
-      case LOBE_METAL_REFLECTION:
-        tint = mix_rgb(tint, mat.specularColor, factor * mat.iridescence);
-        break;
-    }
-  }
-
-  data.bsdf_over_pdf *= tint;
 }
 
 /*
@@ -771,7 +1057,10 @@ void btdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
   // Invalid for reflection / refraction?
   const float nh  = dot(mat.N, h);
   const float k1h = dot(data.k1, h);
-  const float k2h = dot(data.k2, h) * (backside ? -1.0f : 1.0f);
+  // A thin-walled transmission does not refract: h is the half vector of the reflection with the light mirrored to the
+  // front, so the light's cosine with it is k1h. The back-side k2 itself can have a negative one for directions the
+  // sampler produces.
+  const float k2h = (isThinWalled && backside) ? k1h : dot(data.k2, h) * (backside ? -1.0f : 1.0f);
 
   // nk1 and nh must not be 0.0f or state.pdf == NaN.
   if(nk1 <= 0.0f || nh <= 0.0f || k1h < 0.0f || k2h < 0.0f)
@@ -807,16 +1096,18 @@ void btdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
   data.pdf        = hvd_ggx_eval(1.0f / mat.roughness, h0);
 
   float G1;
-  float G2;
-  float G12 = ggx_smith_shadow_mask(G1, G2, float3(dot(mat.T, data.k1), dot(mat.B, data.k1), nk1),
+  float G12 = ggx_smith_shadow_mask(G1, float3(dot(mat.T, data.k1), dot(mat.B, data.k1), nk1),
                                     float3(dot(mat.T, data.k2), dot(mat.B, data.k2), nk2), mat.roughness);
 
   if(!isThinWalled && backside)  // Refraction?
   {
-    // Refraction pdf and BTDF
+    // Refraction pdf and BTDF. The visible normal h refracts k1 into k2, and the density of k2 carries the Jacobian of
+    // that map, |dh/dk2| = ior.y^2 (k2.h) / (ior.x (k1.h) - ior.y (k2.h))^2 (Walter et al. 2007, eq. 17). ior.y is the
+    // index of the side k2 is on: without its square the pdf is that much too small when k2 is in the denser medium,
+    // and the BTDF with it. The sampler's bsdf_over_pdf is the ratio and does not show it.
     const float tmp = k1h * ior.x - k2h * ior.y;
 
-    data.pdf *= k1h * k2h / (nk1 * nh * tmp * tmp);
+    data.pdf *= ior.y * ior.y * k1h * k2h / (nk1 * nh * tmp * tmp);
   }
   else
   {
@@ -831,7 +1122,9 @@ void btdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
   data.pdf *= prob * G1;
 
   // eval output: (glossy part of the) bsdf * dot(k2, normal)
-  data.bsdf_glossy = bsdf * tint;
+  // The transmission BTDF is in the base of fresnel_mix, weighted with 1 - max F at the view angle
+  // (dielectricTransmissionCorrection); a total internal reflection (not backside) is not in the base.
+  data.bsdf_glossy = bsdf * tint * (backside ? dielectricTransmissionCorrection(mat, nk1) : 1.0F);
 }
 
 
@@ -902,8 +1195,7 @@ void btdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMateria
   const float k2h = abs(dot(data.k2, h));
 
   float G1;
-  float G2;
-  float G12 = ggx_smith_shadow_mask(G1, G2, k10, float3(dot(data.k2, mat.T), dot(data.k2, mat.B), nk2), mat.roughness);
+  float G12 = ggx_smith_shadow_mask(G1, k10, float3(dot(data.k2, mat.T), dot(data.k2, mat.B), nk2), mat.roughness);
 
   if(G12 <= 0.0f)
   {
@@ -911,7 +1203,7 @@ void btdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMateria
     return;
   }
 
-  data.bsdf_over_pdf *= G2;
+  data.bsdf_over_pdf *= G12 / G1;  // joint masking-shadowing over the visible-normal pdf's G1
 
   // Compute pdf
   data.pdf = hvd_ggx_eval(1.0f / mat.roughness, h0) * G1;  // * prob;
@@ -919,10 +1211,11 @@ void btdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMateria
 
   if(!isThinWalled && (data.event_type == BSDF_EVENT_GLOSSY_TRANSMISSION))  // if (refraction)
   {
+    // tmp is negative when k2 is in the denser medium (entering glass): only its square enters the Jacobian.
     const float tmp = kh * ior.x - k2h * ior.y;
-    if(tmp > 0)
+    if(tmp != 0.0f)
     {
-      data.pdf *= kh * k2h / (nk1 * h0.z * tmp * tmp);
+      data.pdf *= ior.y * ior.y * kh * k2h / (nk1 * h0.z * tmp * tmp);  // the Jacobian of btdf_ggx_smith_eval
     }
   }
   else
@@ -930,9 +1223,19 @@ void btdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMateria
     data.pdf *= 0.25f / (nk1 * h0.z);
   }
 
-  data.bsdf_over_pdf *= tint;
+  // Transmission is in the base of fresnel_mix (see btdf_ggx_smith_eval); a reflection by total internal reflection is not.
+  data.bsdf_over_pdf *= tint * (tir ? 1.0F : dielectricTransmissionCorrection(mat, nk1));
 }
 
+
+// Sheen sampling density. brdf_sheen_sample draws h from D_Charlie(h) * n.h (hvd_sheen_sample), then mirrors its x
+// and y with probability kh_f / (kh + kh_f) (`flip`), where kh = k1.h and kh_f = k1.h' of the mirrored h'
+// (= 2 n.h n.k1 - kh, if positive). The density of the result per solid angle of h is D n.h * 2 kh / (kh + kh_f), the
+// reflection Jacobian is 1 / (4 k1.h), and kh + kh_f = max(kh, 2 n.h n.k1), so
+//     pdf(k2) = D_Charlie(h) * n.h / (2 * max(k1.h, 2 n.h n.k1)).
+// The code below writes it as D n.h * G1 / (4 n.h n.k1) with the v-cavities G1 = min(1, 2 n.h n.k1 / k1.h), which is
+// the same function (check the two cases of the max). Integrating it over the sphere must give the share of the samples
+// that are not absorbed.
 
 // Evaluates the sheen lobe.
 void brdf_sheen_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
@@ -974,16 +1277,21 @@ void brdf_sheen_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial ma
   float G1;
   float G2;
 
-  const float G12 = vcavities_shadow_mask(G1, G2, h0.z, float3(dot(mat.T, data.k1), dot(mat.B, data.k1), nk1), k1h,
-                                          float3(dot(mat.T, data.k2), dot(mat.B, data.k2), nk2), k2h);
+  // G1 is only needed for the pdf of the sampling (see brdf_sheen_sample); the value is the extension's.
+  vcavities_shadow_mask(G1, G2, h0.z, float3(dot(mat.T, data.k1), dot(mat.B, data.k1), nk1), k1h,
+                        float3(dot(mat.T, data.k2), dot(mat.B, data.k2), nk2), k2h);
   data.pdf *= 0.25f / (nk1 * nh);
-
-  const float3 bsdf = float3(G12 * data.pdf);
-
   data.pdf *= G1;
 
-  // eval output: (glossy part of the) bsdf * dot(k2, normal)
-  data.bsdf_glossy = bsdf * mat.sheenColor;
+  // KHR_materials_sheen: SheenBRDF = D_Charlie * V_Charlie, times dot(k2, normal) as the other lobes. The
+  // lobe is picked with probability p (the share of the sheen), so its value is divided by it.
+  const float p = sheenSelectionWeight(mat, nk1);
+  if(p <= 1e-5F)
+  {
+    data.pdf = 0.0F;
+    return;
+  }
+  data.bsdf_glossy = mat.sheenColor * (D_Charlie(mat.sheenRoughness, nh) * V_Sheen(nk2, nk1, mat.sheenRoughness) * nk2 / p);
 }
 
 
@@ -1040,34 +1348,34 @@ void brdf_sheen_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial ma
   float G1;
   float G2;
 
-  const float G12 = vcavities_shadow_mask(G1, G2, h0.z, k10, k1h, float3(dot(data.k2, mat.T), dot(data.k2, mat.B), nk2), k2h);
-  if(G12 <= 0.0f)
-  {
-    data.event_type = BSDF_EVENT_ABSORB;
-    return;
-  }
-
-  data.bsdf_over_pdf *= G12 / G1;
+  vcavities_shadow_mask(G1, G2, h0.z, k10, k1h, float3(dot(data.k2, mat.T), dot(data.k2, mat.B), nk2), k2h);
 
   // Compute pdf.
   data.pdf = hvd_sheen_eval(invRoughness, h0.z) * G1;
 
   data.pdf *= 0.25f / (nk1 * h0.z);
 
-  data.bsdf_over_pdf *= mat.sheenColor;
+  // KHR_materials_sheen: value = SheenBRDF * dot(k2, normal) = D_Charlie * V_Charlie * nk2, divided by the
+  // pdf of the sampling and by the probability p of picking the lobe.
+  const float p = sheenSelectionWeight(mat, nk1);
+  if(p <= 1e-5F || data.pdf <= 0.0F)
+  {
+    data.event_type = BSDF_EVENT_ABSORB;
+    return;
+  }
+  data.bsdf_over_pdf =
+      mat.sheenColor * (D_Charlie(mat.sheenRoughness, h0.z) * V_Sheen(nk2, nk1, mat.sheenRoughness) * nk2 / (p * data.pdf));
 }
 
 
 /*-------------------------------------------------------------------------------------------------
-# Function `bsdfEvaluateCore`
-> Single-path BSDF evaluation (forward or retro view direction in `data.k1`).
-> Returns the stochastically selected lobe index.
+# Function `bsdfEvaluateLobe`
+> Evaluates one lobe, for the `data.k1` / `data.k2` pair, without the lobe's selection weight but with
+> the per-direction Fresnel factor of the dielectric lobes (see dielectricLobeCorrection). `tint` is
+> the base color as computeLobeWeights left it.
 -------------------------------------------------------------------------------------------------*/
-int bsdfEvaluateCore(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
+void bsdfEvaluateLobe(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, int lobe, float3 tint)
 {
-  float3 tint       = mat.baseColor;
-  float  VdotN      = dot(data.k1, mat.N);
-  int    lobe       = findLobe(mat, VdotN, data.xi.z, tint);
   data.bsdf_diffuse = float3(0, 0, 0);
   data.bsdf_glossy  = float3(0, 0, 0);
   data.pdf          = 0.0;
@@ -1075,17 +1383,21 @@ int bsdfEvaluateCore(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial ma
   if(lobe == LOBE_DIFFUSE_REFLECTION)
   {
     brdf_diffuse_eval(data, mat, tint);
+    data.bsdf_diffuse *= dielectricLobeCorrection(mat, data.k1, data.k2, false);
   }
   else if(lobe == LOBE_DIFFUSE_TRANSMISSION)
   {
     // Per KHR_materials_diffuse_transmission, the BTDF color is `diffuseTransmissionColorFactor`,
-    // independent of `baseColor`. Pass it directly (bypassing the iridescence-modified `tint`,
-    // which only applies to the dielectric base / specular layers).
+    // independent of `baseColor`. Pass it directly (bypassing `tint`, which is the base color of the
+    // dielectric base / specular layers).
     brdf_diffuse_transmission_eval(data, mat, mat.diffuseTransmissionColorFactor);
+    data.bsdf_diffuse *= float3(dielectricTransmissionCorrection(mat, dot(data.k1, mat.N)));
   }
   else if(lobe == LOBE_SPECULAR_REFLECTION)
   {
-    brdf_ggx_smith_eval(data, mat, LOBE_SPECULAR_REFLECTION, mat.specularColor);
+    // The colored Fresnel (specularColor and iridescence included) is in the correction.
+    brdf_ggx_smith_eval(data, mat);
+    data.bsdf_glossy *= dielectricLobeCorrection(mat, data.k1, data.k2, true);
   }
   else if(lobe == LOBE_SPECULAR_TRANSMISSION)
   {
@@ -1094,41 +1406,58 @@ int bsdfEvaluateCore(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial ma
   }
   else if(lobe == LOBE_METAL_REFLECTION)
   {
-    brdf_ggx_smith_eval(data, mat, LOBE_METAL_REFLECTION, mat.baseColor);
+    brdf_ggx_smith_eval(data, mat);
+    data.bsdf_glossy *= metalLobeTint(mat, data.k1, data.k2);
   }
   else if(lobe == LOBE_CLEARCOAT_REFLECTION)
   {
-    mat.roughness   = float2(mat.clearcoatRoughness * mat.clearcoatRoughness);
-    mat.N           = mat.Nc;
-    mat.iridescence = 0.0f;
-    brdf_ggx_smith_eval(data, mat, LOBE_CLEARCOAT_REFLECTION, float3(1, 1, 1));
+    mat.roughness = float2(mat.clearcoatRoughness * mat.clearcoatRoughness);
+    useClearcoatFrame(mat);
+    brdf_ggx_smith_eval(data, mat);
+    data.bsdf_glossy *= multiScatterFactor(mat.ggxAlbedoCoatView, float3(0.04F));
   }
   else if(lobe == LOBE_SHEEN_REFLECTION)
   {
     brdf_sheen_eval(data, mat);
   }
 
-  // Occlusion effect (glTF occlusion texture)
-  data.bsdf_diffuse *= mat.occlusion;
-  data.bsdf_glossy *= mat.occlusion;
+  // mat.occlusion is deliberately not applied: the occlusion texture only attenuates ambient (indirect) light
+  // and "Client implementations that are capable of computing indirect lighting themselves, e.g., via path
+  // tracing, SHOULD ignore the occlusion texture" (glTF 2.0, "Occlusion Texture"). It is also not applied by
+  // the sampling functions, so evaluation and sampling stay consistent. The rasterizer applies it to its IBL.
+}
 
+/*-------------------------------------------------------------------------------------------------
+# Function `bsdfEvaluateCore`
+> Single-path BSDF evaluation (forward or retro view direction in `data.k1`).
+> Returns the stochastically selected lobe index.
+-------------------------------------------------------------------------------------------------*/
+int bsdfEvaluateCore(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
+{
+  float3 tint  = mat.baseColor;
+  float  VdotN = dot(data.k1, mat.N);
+  int    lobe  = findLobe(mat, VdotN, dot(data.k1, mat.Nc), data.xi.z, tint);
+  bsdfEvaluateLobe(data, mat, lobe, tint);
   return lobe;
 }
 
 /*-------------------------------------------------------------------------------------------------
 # Function `bsdfEvaluateRetroreflectionBlend`
-> Blends a Minimal Retroreflective Microfacet Model evaluation into an already evaluated forward BSDF.
+> Blends the evaluation of a lobe at the retroreflective view into the one at the view in `data`.
+
+KHR_materials_retroreflection (Portsmouth et al. 2026, Minimal Retroreflective Microfacet model): the
+retroreflective variant of a BRDF is the same BRDF with the view direction V replaced by reflect(-V, N), and
+the material is mix(brdf, brdf_retro, w). Only the metal and the dielectric base are blended, so the same
+lobe (the one picked with the forward view) is evaluated again, not a new one picked at the retro view, which
+could be a coat, sheen or transmission lobe.
 -------------------------------------------------------------------------------------------------*/
-void bsdfEvaluateRetroreflectionBlend(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, float blend)
+void bsdfEvaluateRetroreflectionBlend(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, int lobe, float3 tint, float blend)
 {
-  // Portsmouth et al. 2026's Minimal Retroreflective Microfacet Model
-  // (https://jcgt.org/published/0015/01/04/) wraps an existing microfacet BSDF
-  // by replacing the view direction V with reflect(-V, N).
   BsdfEvaluateData dRetro;
   dRetro.k1 = reflect(-data.k1, mat.N);
   dRetro.k2 = data.k2;
   dRetro.xi = data.xi;
-  bsdfEvaluateCore(dRetro, mat);
+  bsdfEvaluateLobe(dRetro, mat, lobe, tint);
 
   data.bsdf_diffuse = lerp(data.bsdf_diffuse, dRetro.bsdf_diffuse, blend);
   data.bsdf_glossy  = lerp(data.bsdf_glossy, dRetro.bsdf_glossy, blend);
@@ -1147,6 +1476,8 @@ The diffuse lobe evaluation and the sum of the specular lobe evaluations
 (including the cosine term from the rendering equation) will be returned in
 `data.bsdf_diffuse` and `data.bsdf_glossy`. Additionally, the probability that
 the sampling code will return this direction will be returned in `data.pdf`.
+For a retroreflective material that pdf is the blend of the forward and retroreflective ones; use
+`bsdfEvaluateAll` where the exact pdf of each branch matters (multiple importance sampling).
 -------------------------------------------------------------------------------------------------*/
 void bsdfEvaluate(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
 {
@@ -1154,11 +1485,73 @@ void bsdfEvaluate(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
   const int   lobe  = bsdfEvaluateCore(data, mat);
   const float blend = mat.retroreflection;
   // Portsmouth et al. Sec. 5 / MaterialX: MRM applies to the base specular lobes only; keep
-  // regular BTDF, clearcoat, and sheen unaffected.
+  // regular BTDF, clearcoat, and sheen unaffected. (The lobe value uses the base color as tint.)
   if(blend > 0.0f && isRetroreflectionLobe(lobe))
   {
-    bsdfEvaluateRetroreflectionBlend(data, mat, blend);
+    bsdfEvaluateRetroreflectionBlend(data, mat, lobe, mat.baseColor, blend);
   }
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `bsdfEvaluateAll`
+> Next-event evaluation that visits every lobe instead of picking one at random, and applies the
+> multiple importance sampling weight against a light sampled with density `lightPdf`
+> (`DIRAC` for a delta light: weight 1).
+
+`bsdfEvaluate()` picks a lobe with its weight as probability, so a light sample reaches a lobe that
+carries only a few percent of the energy (a dielectric's specular at normal incidence) in that few
+percent of the cases, and then with a large value: sparkles. Summing the lobes with their weights
+has the same expected value, since each lobe is weighted by the probability the sampler would have
+picked it with, and its MIS weight uses that lobe's own pdf, the one `bsdfSample()` reports when it
+picks it. The BSDF-sampled path of the renderer is therefore unchanged.
+
+The result is already MIS-weighted: add `bsdf_diffuse + bsdf_glossy` times the light's
+`radianceOverPdf`, without a further weight. `data.pdf` returns the mixture density.
+A retroreflective lobe is two terms, one per branch `bsdfSample()` can take: the forward view with
+probability 1 - w and the retro view with probability w. Each is weighted by its own MIS weight, with the pdf
+scaled by that branch probability, as the sampling reports it. (Blending the two pdfs into one would make the
+weights of the two techniques stop adding up to 1.)
+`data.xi` does not pick a lobe; only `xi.z` is read, by the dispersion of the transmission lobe.
+-------------------------------------------------------------------------------------------------*/
+void bsdfEvaluateAll(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, float lightPdf)
+{
+  float3 tint               = mat.baseColor;
+  float  VdotN              = dot(data.k1, mat.N);
+  ARRAY_TYPE(float, LOBE_COUNT, weight) = computeLobeWeights(mat, VdotN, dot(data.k1, mat.Nc), tint);
+
+  const float3 k1 = data.k1, k2 = data.k2, xi = data.xi;
+  const float  blend      = mat.retroreflection;
+  float3       sumDiffuse = float3(0), sumGlossy = float3(0);
+  float        sumPdf = 0.0F;
+  for(int lobe = 0; lobe < LOBE_COUNT; ++lobe)
+  {
+    if(weight[lobe] <= 0.0F)
+      continue;
+
+    // The views this lobe is evaluated at, with the probability the sampling takes each branch
+    const bool retro = blend > 0.0F && isRetroreflectionLobe(lobe);
+    for(int branch = 0; branch < (retro ? 2 : 1); ++branch)
+    {
+      const float branchProb = retro ? (branch == 0 ? 1.0F - blend : blend) : 1.0F;
+      if(branchProb <= 0.0F)
+        continue;
+      BsdfEvaluateData d;
+      d.k1 = (branch == 0) ? k1 : reflect(-k1, mat.N);
+      d.k2 = k2;
+      d.xi = xi;
+      bsdfEvaluateLobe(d, mat, lobe, tint);
+      if(d.pdf <= 0.0F)
+        continue;
+      const float pdf = branchProb * d.pdf;
+      const float w   = weight[lobe] * branchProb * ((lightPdf == DIRAC) ? 1.0F : lightPdf / (lightPdf + pdf));
+      sumDiffuse += w * d.bsdf_diffuse;
+      sumGlossy += w * d.bsdf_glossy;
+      sumPdf += weight[lobe] * pdf;
+    }
+  }
+  data.bsdf_diffuse = sumDiffuse;
+  data.bsdf_glossy  = sumGlossy;
+  data.pdf          = sumPdf;
 }
 
 
@@ -1175,16 +1568,22 @@ void bsdfSampleLobe(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat, 
   if(lobe == LOBE_DIFFUSE_REFLECTION)
   {
     brdf_diffuse_sample(data, mat, tint);
+    if(data.event_type != BSDF_EVENT_ABSORB)
+      data.bsdf_over_pdf *= dielectricLobeCorrection(mat, data.k1, data.k2, false);
   }
   else if(lobe == LOBE_DIFFUSE_TRANSMISSION)
   {
     // Per KHR_materials_diffuse_transmission, the BTDF color is `diffuseTransmissionColorFactor`,
     // independent of `baseColor`. Pass it directly; see brdf_diffuse_transmission_eval dispatch.
     brdf_diffuse_transmission_sample(data, mat, mat.diffuseTransmissionColorFactor);
+    if(data.event_type != BSDF_EVENT_ABSORB)
+      data.bsdf_over_pdf *= float3(dielectricTransmissionCorrection(mat, dot(data.k1, mat.N)));
   }
   else if(lobe == LOBE_SPECULAR_REFLECTION)
   {
-    brdf_ggx_smith_sample(data, mat, LOBE_SPECULAR_REFLECTION, mat.specularColor);
+    brdf_ggx_smith_sample(data, mat);
+    if(data.event_type != BSDF_EVENT_ABSORB)
+      data.bsdf_over_pdf *= dielectricLobeCorrection(mat, data.k1, data.k2, true);
   }
   else if(lobe == LOBE_SPECULAR_TRANSMISSION)
   {
@@ -1193,16 +1592,17 @@ void bsdfSampleLobe(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat, 
   }
   else if(lobe == LOBE_METAL_REFLECTION)
   {
-    brdf_ggx_smith_sample(data, mat, LOBE_METAL_REFLECTION, mat.baseColor);
+    brdf_ggx_smith_sample(data, mat);
+    if(data.event_type != BSDF_EVENT_ABSORB)
+      data.bsdf_over_pdf *= metalLobeTint(mat, data.k1, data.k2);
   }
   else if(lobe == LOBE_CLEARCOAT_REFLECTION)
   {
-    mat.roughness   = float2(mat.clearcoatRoughness * mat.clearcoatRoughness);
-    mat.N           = mat.Nc;
-    mat.B           = normalize(cross(mat.N, mat.T));  // Assumes Nc and Tc are not collinear!
-    mat.T           = cross(mat.B, mat.N);
-    mat.iridescence = 0.0f;
-    brdf_ggx_smith_sample(data, mat, LOBE_CLEARCOAT_REFLECTION, float3(1, 1, 1));
+    mat.roughness = float2(mat.clearcoatRoughness * mat.clearcoatRoughness);
+    useClearcoatFrame(mat);
+    brdf_ggx_smith_sample(data, mat);
+    if(data.event_type != BSDF_EVENT_ABSORB)
+      data.bsdf_over_pdf *= multiScatterFactor(mat.ggxAlbedoCoatView, float3(0.04F));
   }
   else if(lobe == LOBE_SHEEN_REFLECTION)
   {
@@ -1269,7 +1669,7 @@ void bsdfSample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
   // reflection, not transmission, clearcoat, or sheen).
   float3 tint  = mat.baseColor;
   float  VdotN = dot(data.k1, mat.N);
-  int    lobe  = findLobe(mat, VdotN, data.xi.z, tint);
+  int    lobe  = findLobe(mat, VdotN, dot(data.k1, mat.Nc), data.xi.z, tint);
 
   float       pathProb = 1.0f;
   const float blend    = mat.retroreflection;
@@ -1282,13 +1682,13 @@ void bsdfSample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
 
   bsdfSampleLobe(data, mat, lobe, tint);
 
-  // If we have retroreflection and we didn't get absorption, account for the path selection probability.
-  if(hasRetro && pathProb > 0.0f && data.event_type != BSDF_EVENT_ABSORB)
-  {
-    data.bsdf_over_pdf /= pathProb;
-    if(data.pdf != DIRAC)
-      data.pdf *= pathProb;
-  }
+  // If we have retroreflection and we didn't get absorption, the path selection probability multiplies the pdf, which
+  // is then the one of this branch as a sampling technique (what bsdfEvaluateAll's MIS weights count). It does not
+  // divide bsdf_over_pdf: the material is mix(brdf, brdf_retro, w), so the branch taken carries the weight q (w or
+  // 1 - w) and is picked with probability q. They cancel, and f_b / pdf_b is the estimate. Dividing by q as well
+  // would estimate the sum of the two branches instead of their blend.
+  if(hasRetro && pathProb > 0.0f && data.event_type != BSDF_EVENT_ABSORB && data.pdf != DIRAC)
+    data.pdf *= pathProb;
 }
 
 /*-------------------------------------------------------------------------------------------------
@@ -1338,19 +1738,19 @@ void bsdfEvaluateSimple(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial
   float  fDiffuse          = schlickFresnel(1.0F - c_min_reflectance, 0.0F, VdotH) * (1.0F - mat.metallic);
 
   // Specular GGX
-  float3 localH  = float3(dot(mat.T, H), dot(mat.B, H), NdotH);
-  float  d       = hvd_ggx_eval(1.0f / mat.roughness, localH);
-  float3 localK1 = float3(dot(mat.T, data.k1), dot(mat.B, data.k1), NdotV);
-  float3 localK2 = float3(dot(mat.T, data.k2), dot(mat.B, data.k2), NdotL);
-  float  G1 = 0.0f, G2 = 0.0f;
-  ggx_smith_shadow_mask(G1, G2, localK1, localK2, mat.roughness);
+  float3      localH  = float3(dot(mat.T, H), dot(mat.B, H), NdotH);
+  float       d       = hvd_ggx_eval(1.0f / mat.roughness, localH);
+  float3      localK1 = float3(dot(mat.T, data.k1), dot(mat.B, data.k1), NdotV);
+  float3      localK2 = float3(dot(mat.T, data.k2), dot(mat.B, data.k2), NdotL);
+  float       G1 = 0.0f;
+  const float G12 = ggx_smith_shadow_mask(G1, localK1, localK2, mat.roughness);
 
   float diffusePdf  = M_1_PI * NdotL;
   float specularPdf = G1 * d * 0.25f / (NdotV * NdotH);
   data.pdf          = lerp(diffusePdf, specularPdf, bsdfSimpleGlossyProbability(NdotV, mat.metallic));
 
-  data.bsdf_diffuse = mat.baseColor * fDiffuse * diffusePdf;  // Lambertian
-  data.bsdf_glossy  = fGlossy * G2 * specularPdf;             // GGX-Smith
+  data.bsdf_diffuse = mat.baseColor * fDiffuse * diffusePdf;                  // Lambertian
+  data.bsdf_glossy  = fGlossy * (G1 > 0.0f ? G12 / G1 : 0.0f) * specularPdf;  // GGX-Smith
 }
 
 /*-------------------------------------------------------------------------------------------------

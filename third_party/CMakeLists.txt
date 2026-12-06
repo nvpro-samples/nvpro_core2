@@ -298,10 +298,7 @@ if(NOT TARGET zstd)
   set(_ZSTD_DIR ${CMAKE_CURRENT_LIST_DIR}/zstd)
   # The EXCLUDE_FROM_ALL here removes Zstd from the INSTALL target
   add_subdirectory(${_ZSTD_DIR}/build/cmake ${CMAKE_BINARY_DIR}/zstd EXCLUDE_FROM_ALL)
-  # zstd defines clean-all and uninstall targets we can't seem to avoid.
-  # Remove them from BUILD_ALL so that it doesn't fail:
-  set_target_properties(clean-all uninstall PROPERTIES EXCLUDE_FROM_DEFAULT_BUILD 1)
-  set_property(TARGET libzstd_static clean-all uninstall PROPERTY FOLDER "ThirdParty")
+  set_property(TARGET libzstd_static PROPERTY FOLDER "ThirdParty")
 endif()
 
 # Basis Universal support in nvimageformats is enabled by default, but projects

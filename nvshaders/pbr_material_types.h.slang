@@ -77,6 +77,18 @@ struct PbrMaterial
   float3 sheenColor;  // KHR_materials_sheen
   float  sheenRoughness;
 
+  // Directional albedos E(V): the BRDF integrated over the light direction for the view direction V (the
+  // directional-hemispherical reflectance). The caller reads them from tables and fills them with `pbrSetViewAlbedos`
+  // (bsdf_functions.h.slang), once per hit; each stays <= 0 (not provided) otherwise, and the BSDF then falls back to
+  // single scattering and a fit of the sheen table.
+  float ggxAlbedoView;      // E(V.N, roughness) of the single-scattering GGX with F = 1 (LUT: A + B)
+  float ggxAlbedoCoatView;  // E(V.Nc, clearcoatRoughness) of the same GGX table, for the clearcoat
+  float sheenAlbedoView;    // E(V.N, sheenRoughness) of the Charlie sheen LUT
+  float ggxBView;           // B(V.N, roughness): the part of ggxAlbedoView that Schlick's (1 - V.H)^5 term carries (the table's second channel); <= 0 with ggxAlbedoView: not provided
+  // The view's half of the diffuse's coupling to the dielectric specular, (1 - E(V)) / (1 - Eavg) (see `dielectricDiffuseViewHalf` in
+  // bsdf_functions.h.slang). Negative: not provided, the diffuse keeps the specification's fresnel_mix, 1 - F(V.H).
+  float diffuseViewHalf;
+
   float  diffuseTransmissionFactor;  // KHR_materials_diffuse_transmission
   float3 diffuseTransmissionColorFactor;
 
@@ -129,6 +141,12 @@ PbrMaterial defaultPbrMaterial()
   mat.sheenColor     = float3(0.0F);
   mat.sheenRoughness = 0.0F;
   mat.occlusion      = 1.0F;
+
+  mat.ggxAlbedoView     = -1.0F;  // not provided: set by pbrSetViewAlbedos (bsdf_functions.h.slang)
+  mat.ggxAlbedoCoatView = -1.0F;
+  mat.sheenAlbedoView   = -1.0F;
+  mat.ggxBView          = -1.0F;
+  mat.diffuseViewHalf   = -1.0F;
 
   mat.diffuseTransmissionFactor      = 0.0F;
   mat.diffuseTransmissionColorFactor = float3(1.0F);

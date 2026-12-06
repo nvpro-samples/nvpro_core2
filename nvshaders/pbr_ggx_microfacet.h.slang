@@ -145,16 +145,59 @@ float smith_shadow_or_mask(const float3 k, const float2 roughness)
 
 /*-------------------------------------------------------------------------------------------------
 # Function `ggx_smith_shadow_mask`
-> The uncorrelated Smith shadowing-masking function.
+> Returns the height-correlated joint Smith shadowing-masking function, given input and output
+> directions in the local tangent frame.
 
-Note that the joint Smith shadowing-masking function may be more realistic.
+While earlier versions of glTF used uncorrelated Smith, the glTF specification has used joint Smith
+(which is more accurate; see Heitz 2014) since https://github.com/KhronosGroup/glTF/pull/2541 .
+
+`G1` will be set to the separate shadowing-masking term for `k1`, so that you can use it as the PDF
+for VNDF sampling. (The bsdf_over_pdf factor is then G12, the output of this function, divided by G1.)
 -------------------------------------------------------------------------------------------------*/
-float ggx_smith_shadow_mask(NVSHADERS_OUT_TYPE(float) G1, NVSHADERS_OUT_TYPE(float) G2, const float3 k1, const float3 k2, const float2 roughness)
+float ggx_smith_shadow_mask(NVSHADERS_OUT_TYPE(float) G1, const float3 k1, const float3 k2, const float2 roughness)
 {
-  G1 = smith_shadow_or_mask(k1, roughness);
-  G2 = smith_shadow_or_mask(k2, roughness);
+  G1             = smith_shadow_or_mask(k1, roughness);
+  const float G2 = smith_shadow_or_mask(k2, roughness);
 
-  return G1 * G2;
+  const float denom = G1 + G2 - G1 * G2;
+  return denom > 0.0f ? (G1 * G2) / denom : 0.0f;
+}
+
+// Inverse CDF of D(α) in solid angle (no n·h weighting). Karis-style GGX importance sample of the half-vector, in the
+// local frame (+z is the normal); `alpha` is the GGX α (perceptualRoughness²). Used by the bakes of the BRDF table and
+// of the prefiltered environment.
+float3 ggxSample(float2 xi, float alpha)
+{
+  // compute half-vector in spherical coordinates
+  float phi       = 2.0F * M_PI * xi.x;
+  float cos_theta = sqrt((1.0F - xi.y) / (1.0F + (alpha * alpha - 1.0F) * xi.y));
+  // The ratio above can round to just over 1 at a tiny alpha, and sqrt of the negative would be NaN: a NaN half-vector
+  // fails the n·l > 0 test of the bakes, so those samples were silently dropped and E fell from 1 to ~0.4 at roughness < 0.01.
+  cos_theta       = min(cos_theta, 1.0F);  // so that 1 - cos_theta^2 below cannot be negative
+  float sin_theta = sqrt(1.0F - cos_theta * cos_theta);
+
+  return float3(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+}
+
+// Smith masking of GGX for one direction (exact, not Schlick's approximation of it).
+float smithG1Ggx(float ndotx, float alpha)
+{
+  const float a2 = alpha * alpha;
+  return 2.0F * ndotx / (ndotx + sqrt(a2 + (1.0F - a2) * ndotx * ndotx));
+}
+
+// The height-correlated Smith joint masking-shadowing function, G1 G2 / (G1 + G2 - G1 G2), which the glTF 2.0
+// specification (Appendix B) prints for the specular BRDF. The table therefore holds the albedo of that BRDF, so a
+// renderer that evaluates it can use the table for energy compensation (multiple scattering) as well.
+float geometrySmith(float3 normal, float3 view, float3 light, float roughness)
+{
+  const float alpha = roughness * roughness;
+  const float ndotv = max(dot(normal, view), 0.0F);
+  const float ndotl = max(dot(normal, light), 0.0F);
+  const float g1    = smithG1Ggx(ndotv, alpha);
+  const float g2    = smithG1Ggx(ndotl, alpha);
+
+  return (g1 * g2) / max(g1 + g2 - g1 * g2, 1e-6F);
 }
 
 // Computes the squared norm of s/p polarized Fresnel reflection coefficients and phase shifts in complex unit circle.
@@ -466,15 +509,12 @@ float3 flip(const float3 h, const float3 k, float xi)
 // in `pbr_direct_eval.h.slang` and `pbr_ibl_eval.h.slang` can match the reference renderer
 // pixel-for-pixel.
 //
-// These primitives use a different mathematical model than the Monte Carlo PT helpers above:
-//   * Smith G is height-correlated `V_GGX` (Heitz 2014), not uncorrelated `G1*G2`.
-//   * The NDF is given in non-projected form (`D_GGX(NdotH, alpha)`), not the VNDF projected form
-//     that pairs with `hvd_ggx_sample_vndf`.
-//   * Sheen uses Estevez & Kulla 2017's `D_Charlie` / `lambdaSheen` / `V_Sheen` family rather
-//     than v-cavities + `hvd_sheen_eval`.
-//
-// They are NOT used by the Monte Carlo path tracer's `bsdfEvaluate` / `bsdfSample` -- those keep
-// the MC-friendly approximations above so MIS PDFs cancel correctly.
+// These primitives are the closed forms the specification and its extensions print (`D_GGX`, `V_GGX`,
+// `D_Charlie`, `V_Sheen`), written for a deterministic light. The Monte Carlo helpers above use the same
+// height-correlated Smith function, but with the visible-normal form of the distribution that pairs with
+// `hvd_ggx_sample_vndf`, and the sheen lobe is sampled with a v-cavity density (see brdf_sheen_eval). The
+// BSDF code in bsdf_functions.h.slang uses D_Charlie and V_Sheen for the value of the sheen lobe; both families agree,
+// they differ in what is cheap for sampling and what for a point light.
 
 // -------------------------------------------------------------------------------------------------
 // Microfacet primitives (Khronos `brdf.glsl` ports)

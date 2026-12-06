@@ -780,6 +780,7 @@ struct Material {
   std::string uid;  // glTF 2.1 unique ID (child-of-root)
 
   std::vector<double> emissiveFactor{0.0, 0.0, 0.0};  // length 3. default [0, 0, 0]
+  double emissiveStrength{1.0};  // glTF 2.1 core material.emissiveStrength (promoted from KHR_materials_emissive_strength); default 1.0, min 0.0
   std::string alphaMode{"OPAQUE"}; // default "OPAQUE"
   double alphaCutoff{0.5};        // default 0.5
   bool doubleSided{false};        // default false
@@ -1059,6 +1060,7 @@ class Node {
   int light{-1};    // light source index (KHR_lights_punctual)
   int emitter{-1};  // audio emitter index (KHR_audio)
   int externalAsset{-1};  // external asset index (glTF 2.1 external assets)
+  bool visible{true};  // glTF 2.1 core node.visible (promoted from KHR_node_visibility); false hides the node and its subtree
   BoundingVolume boundingVolume;  // glTF 2.1 bounding volume
   std::vector<int> lods; // level of detail nodes (MSFT_lod)
   std::vector<int> children;
@@ -1796,8 +1798,16 @@ class TinyGLTF {
                       const char *str, const unsigned int length,
                       const std::string &base_dir, unsigned int check_sections);
 
+  /// Binary glTF version 3 (glTF 2.1), called by LoadBinaryFromMemory.
+  bool LoadBinaryV3FromMemory(Model *model, std::string *err, std::string *warn,
+                              const unsigned char *bytes, size_t size,
+                              const std::string &base_dir, unsigned int check_sections);
+
   const unsigned char *bin_data_ = nullptr;
   size_t bin_size_ = 0;
+  // GLB version 3: every chunk of the file, in order, for buffers that select one with `chunk`.
+  // The pointer is null for a chunk whose encoding is not supported.
+  std::vector<std::pair<const unsigned char *, size_t>> glb_chunks_;
   bool is_binary_ = false;
 
   ParseStrictness strictness_ = ParseStrictness::Strict;
@@ -2289,6 +2299,7 @@ bool Material::operator==(const Material &other) const {
          (this->occlusionTexture == other.occlusionTexture) &&
          (this->emissiveTexture == other.emissiveTexture) &&
          Equals(this->emissiveFactor, other.emissiveFactor) &&
+         TINYGLTF_DOUBLE_EQUAL(this->emissiveStrength, other.emissiveStrength) &&
          (this->alphaMode == other.alphaMode) &&
          TINYGLTF_DOUBLE_EQUAL(this->alphaCutoff, other.alphaCutoff) &&
          (this->doubleSided == other.doubleSided) &&
@@ -2383,6 +2394,7 @@ bool Node::operator==(const Node &other) const {
          (this->light == other.light) && (this->emitter == other.emitter) &&
          this->name == other.name && this->uid == other.uid &&
          this->externalAsset == other.externalAsset &&
+         this->visible == other.visible &&
          this->boundingVolume == other.boundingVolume &&
          this->lods == other.lods && Equals(this->rotation, other.rotation) &&
          Equals(this->scale, other.scale) && this->skin == other.skin &&
@@ -4945,7 +4957,9 @@ static bool ParseBuffer(Buffer *buffer, std::string *err, const detail::json &o,
                         const std::string &basedir,
                         const size_t max_buffer_size, bool is_binary = false,
                         const unsigned char *bin_data = nullptr,
-                        size_t bin_size = 0) {
+                        size_t bin_size = 0,
+                        const std::vector<std::pair<const unsigned char *, size_t>>
+                            *glb_chunks = nullptr) {
   size_t byteLength;
   if (!ParseUnsignedProperty(&byteLength, err, o, "byteLength", true,
                              "Buffer")) {
@@ -5012,6 +5026,24 @@ static bool ParseBuffer(Buffer *buffer, std::string *err, const detail::json &o,
       }
     } else {
       // load data from (embedded) binary data
+
+      // glTF 2.1 (GLB version 3): `chunk` selects any chunk of the file, of any type, as the data.
+      detail::json_const_iterator chunk_it;
+      if (glb_chunks && detail::FindMember(o, "chunk", chunk_it)) {
+        size_t chunk_index = 0;
+        if (!ParseUnsignedProperty(&chunk_index, err, o, "chunk", false, "Buffer")) {
+          return false;
+        }
+        if (chunk_index >= glb_chunks->size()) {
+          if (err) {
+            (*err) += "Buffer `chunk' " + std::to_string(chunk_index) +
+                      " does not exist in the GLB.\n";
+          }
+          return false;
+        }
+        bin_data = (*glb_chunks)[chunk_index].first;
+        bin_size = (*glb_chunks)[chunk_index].second;
+      }
 
       if ((bin_size == 0) || (bin_data == nullptr)) {
         if (err) {
@@ -5656,6 +5688,13 @@ static bool ParseNode(Node *node, std::string *err, const detail::json &o,
   ParseIntegerProperty(&externalAsset, err, o, "externalAsset", false);
   node->externalAsset = externalAsset;
 
+  // glTF 2.1: core node.visible
+  {
+    bool visible = true;
+    ParseBooleanProperty(&visible, err, o, "visible", false);
+    node->visible = visible;
+  }
+
   {
     detail::json_const_iterator bvIt;
     if (detail::FindMember(o, "boundingVolume", bvIt) &&
@@ -5997,6 +6036,13 @@ static bool ParseMaterial(Material *material, std::string *err, std::string *war
   } else {
     // fill with default values
     material->emissiveFactor = {0.0, 0.0, 0.0};
+  }
+
+  // glTF 2.1: core material.emissiveStrength
+  {
+    double emissiveStrength = 1.0;
+    ParseNumberProperty(&emissiveStrength, err, o, "emissiveStrength", false);
+    material->emissiveStrength = emissiveStrength;
   }
 
   ParseStringProperty(&material->alphaMode, err, o, "alphaMode",
@@ -6783,7 +6829,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
       if (!ParseBuffer(&buffer, err, o,
                        store_original_json_for_extras_and_extensions_, &fs,
                        &uri_cb, base_dir, max_external_file_size_, is_binary_,
-                       bin_data_, bin_size_)) {
+                       bin_data_, bin_size_, &glb_chunks_)) {
         return false;
       }
 
@@ -7395,6 +7441,7 @@ bool TinyGLTF::LoadASCIIFromString(Model *model, std::string *err,
   is_binary_ = false;
   bin_data_ = nullptr;
   bin_size_ = 0;
+  glb_chunks_.clear();
 
   return LoadFromString(model, err, warn, str, length, base_dir,
                         check_sections);
@@ -7443,6 +7490,101 @@ bool TinyGLTF::LoadASCIIFromFile(Model *model, std::string *err,
   return ret;
 }
 
+// glTF 2.1 GLB binary version 3 (draft-2.1): a 16-byte header (magic, version, uint64 total length)
+// followed by any number of chunks. Each chunk is (uint32 type, uint32 encoding, uint64 length) and its
+// data, and starts on an 8-byte boundary; the padding is not part of the length. The glTF JSON is the first
+// JSON chunk. Buffers pick their data with `buffer.chunk`, and buffer 0 without `chunk` or `uri` uses
+// chunk 1. Chunk encodings other than 0 (plain) are not supported.
+// The layout written by earlier versions of this file, (uint64 length, uint32 type, uint32 encoding) with
+// 4-byte padding, is detected from the first chunk header and still read.
+bool TinyGLTF::LoadBinaryV3FromMemory(Model *model, std::string *err,
+                                      std::string *warn,
+                                      const unsigned char *bytes, size_t size,
+                                      const std::string &base_dir,
+                                      unsigned int check_sections) {
+  const uint32_t kJson = 0x4E4F534A, kBin = 0x004E4942;
+  auto rd32 = [&](uint64_t off) {
+    uint32_t v = 0;
+    memcpy(&v, bytes + off, 4);
+    swap4(&v);
+    return v;
+  };
+  auto rd64 = [&](uint64_t off) {
+    uint64_t v = 0;
+    memcpy(&v, bytes + off, 8);
+    swap8(&v);
+    return v;
+  };
+  auto fail = [&](const char *msg) {
+    if (err) {
+      (*err) = msg;
+    }
+    return false;
+  };
+
+  if (size < 32) {
+    return fail("Too short data size for glTF Binary.");
+  }
+  const uint64_t length = rd64(8);
+  if ((length >> 63) != 0 || length > uint64_t(size) || length < 32) {
+    return fail("Invalid glTF binary. GLB v3 length is wrong.");
+  }
+
+  const uint32_t first = rd32(16);
+  const bool     typeFirst = (first == kJson || first == kBin);  // draft layout; else the older one
+  const uint64_t alignment = typeFirst ? 8 : 4;
+
+  std::vector<uint32_t> types;
+  const unsigned char  *json = nullptr;
+  uint64_t              json_length = 0;
+  uint64_t              off = 16;
+  while (off + 16 <= length) {
+    uint32_t type, encoding;
+    uint64_t chunk_length;
+    if (typeFirst) {
+      type = rd32(off);
+      encoding = rd32(off + 4);
+      chunk_length = rd64(off + 8);
+    } else {
+      chunk_length = rd64(off);
+      type = rd32(off + 8);
+      encoding = rd32(off + 12);
+    }
+    off += 16;
+    if ((chunk_length >> 63) != 0 || chunk_length > length - off) {
+      return fail("Invalid glTF binary. GLB v3 chunk exceeds the file size.");
+    }
+    if (type == kJson && !json) {
+      if (encoding != 0 || chunk_length < 1) {
+        return fail("Invalid glTF binary. The GLB v3 JSON chunk is empty or uses an unsupported encoding.");
+      }
+      json = bytes + off;
+      json_length = chunk_length;
+    }
+    glb_chunks_.emplace_back(encoding == 0 ? bytes + off : nullptr, size_t(chunk_length));
+    types.push_back(type);
+    off += chunk_length;
+    off = (off + alignment - 1) / alignment * alignment;
+  }
+  if (!json) {
+    return fail("Invalid glTF binary. GLB v3 has no JSON chunk.");
+  }
+  if (json_length > (std::numeric_limits<unsigned int>::max)()) {
+    return fail("JSON chunk too large to parse.");
+  }
+
+  // Buffer 0 without `chunk` or `uri` is stored in chunk 1, which must be a BIN chunk.
+  bin_data_ = nullptr;
+  bin_size_ = 0;
+  if (glb_chunks_.size() > 1 && types[1] == kBin && glb_chunks_[1].first && glb_chunks_[1].second) {
+    bin_data_ = glb_chunks_[1].first;
+    bin_size_ = glb_chunks_[1].second;
+  }
+  is_binary_ = true;
+  return LoadFromString(model, err, warn, reinterpret_cast<const char *>(json),
+                        static_cast<unsigned int>(json_length), base_dir, check_sections);
+}
+
 bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
                                     std::string *warn,
                                     const unsigned char *bytes,
@@ -7470,16 +7612,14 @@ bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
   memcpy(&version, bytes + 4, 4);
   swap4(&version);
 
-  // glTF 2.1 introduces GLB binary version 3, which uses 64-bit length fields and adds a reserved
-  // chunk-encoding field (always 0 in glTF 2.1) to each chunk header. Version 2 keeps 32-bit
-  // lengths. Importers must support both. Layouts:
-  //   v2: header = magic(4) + version(4) + length(4)               = 12 bytes
-  //       chunk  = chunkLength(4) + chunkType(4)                    = 8 bytes
-  //   v3: header = magic(4) + version(4) + length(8)                = 16 bytes
-  //       chunk  = chunkLength(8) + chunkType(4) + chunkEncoding(4) = 16 bytes
-  const bool     isV3 = (version == 3);
-  const uint64_t headerSize = isV3 ? 16ull : 12ull;
-  const uint64_t chunkHeaderSize = isV3 ? 16ull : 8ull;
+  // glTF 2.1 adds GLB binary version 3 (64-bit lengths, chunk encoding, any number of chunks), which
+  // has its own parser. Version 2: 12-byte header, 8-byte chunk headers (uint32 length, uint32 type).
+  glb_chunks_.clear();
+  if (version == 3) {
+    return LoadBinaryV3FromMemory(model, err, warn, bytes, size, base_dir, check_sections);
+  }
+  const uint64_t headerSize = 12ull;
+  const uint64_t chunkHeaderSize = 8ull;
 
   if (uint64_t(size) < headerSize + chunkHeaderSize) {
     if (err) {
@@ -7491,15 +7631,7 @@ bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
   uint64_t     length = 0;         // Total glb size, including header and all chunks.
   uint64_t     chunk0_length = 0;  // JSON data length
   unsigned int chunk0_format = 0;
-  if (isV3) {
-    memcpy(&length, bytes + 8, 8);
-    swap8(&length);
-    memcpy(&chunk0_length, bytes + headerSize, 8);
-    swap8(&chunk0_length);
-    memcpy(&chunk0_format, bytes + headerSize + 8, 4);
-    swap4(&chunk0_format);
-    // bytes[headerSize + 12 .. +16) is the reserved chunk-encoding field (0 in glTF 2.1).
-  } else {
+  {
     unsigned int length32 = 0;
     unsigned int chunk0_length32 = 0;
     memcpy(&length32, bytes + 8, 4);
@@ -7524,15 +7656,7 @@ bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
   // Use 64bit uint to avoid integer overflow.
   uint64_t header_and_json_size = json_start + chunk0_length;
 
-  if (isV3) {
-    // glTF 2.1: the most significant bit of every length must be zero (safe as signed 64-bit).
-    if (((length | chunk0_length) >> 63) != 0) {
-      if (err) {
-        (*err) = "Invalid glTF binary. GLB v3 length exceeds the 63-bit maximum.";
-      }
-      return false;
-    }
-  } else if (header_and_json_size > (std::numeric_limits<uint32_t>::max)()) {
+  if (header_and_json_size > (std::numeric_limits<uint32_t>::max)()) {
     // glTF 2.0 GLB (version 2) does not allow 4GB or more GLB data.
     if (err) {
       (*err) = "Invalid glTF binary. GLB data exceeds 4GB.";
@@ -7588,12 +7712,7 @@ bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
 
     uint64_t     chunk1_length = 0;  // Bin data length
     unsigned int chunk1_format = 0;
-    if (isV3) {
-      memcpy(&chunk1_length, bytes + header_and_json_size, 8);
-      swap8(&chunk1_length);
-      memcpy(&chunk1_format, bytes + header_and_json_size + 8, 4);
-      swap4(&chunk1_format);
-    } else {
+    {
       unsigned int chunk1_length32 = 0;
       memcpy(&chunk1_length32, bytes + header_and_json_size, 4);
       swap4(&chunk1_length32);
@@ -7605,14 +7724,6 @@ bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
     if (chunk1_format != 0x004e4942) {
       if (err) {
         (*err) = "Invalid chunkType for Chunk1.";
-      }
-      return false;
-    }
-
-    if (isV3 && ((chunk1_length >> 63) != 0)) {
-      if (err) {
-        (*err) =
-            "Invalid glTF binary. GLB v3 BIN length exceeds the 63-bit maximum.";
       }
       return false;
     }
@@ -8450,6 +8561,11 @@ static void SerializeGltfMaterial(const Material &material, detail::json &o) {
                                          material.emissiveFactor, o);
   }
 
+  // glTF 2.1: core material.emissiveStrength, written only when not the default
+  if (!TINYGLTF_DOUBLE_EQUAL(material.emissiveStrength, 1.0)) {
+    SerializeNumberProperty<double>("emissiveStrength", material.emissiveStrength, o);
+  }
+
   {
     detail::json pbrMetallicRoughness;
     SerializeGltfPbrMetallicRoughness(material.pbrMetallicRoughness,
@@ -8703,6 +8819,10 @@ static void SerializeGltfNode(const Node &node, detail::json &o) {
 
   if (node.externalAsset != -1) {
     SerializeNumberProperty<int>("externalAsset", node.externalAsset, o);
+  }
+
+  if (!node.visible) {
+    SerializeValue("visible", Value(false), o);
   }
 
   if (node.boundingVolume.shape != -1) {
@@ -9455,8 +9575,8 @@ static bool WriteGltfFile(const std::string &output,
 }
 
 // Writes a GLB binary stream. When `useV3` is true, emits glTF 2.1 GLB binary version 3 (64-bit
-// length fields + a reserved chunk-encoding field, always 0); otherwise emits version 2. See the
-// version-aware layout documented in TinyGLTF::LoadBinaryFromMemory.
+// length fields + a reserved chunk-encoding field, always 0, chunk header type/encoding/length, 8-byte
+// alignment); otherwise emits version 2. See TinyGLTF::LoadBinaryV3FromMemory.
 static bool WriteBinaryGltfStream(std::ostream &stream,
                                   const std::string &content,
                                   const std::vector<unsigned char> &binBuffer,
@@ -9466,11 +9586,12 @@ static bool WriteBinaryGltfStream(std::ostream &stream,
 
   const uint64_t content_size = uint64_t(content.size());
   const uint64_t binBuffer_size = uint64_t(binBuffer.size());
-  // determine number of padding bytes required to ensure 4 byte alignment
+  // determine number of padding bytes required to ensure 4 byte alignment (8 in version 3)
+  const uint64_t alignment = useV3 ? 8 : 4;
   const uint64_t content_padding_size =
-      content_size % 4 == 0 ? 0 : 4 - content_size % 4;
+      content_size % alignment == 0 ? 0 : alignment - content_size % alignment;
   const uint64_t bin_padding_size =
-      binBuffer_size % 4 == 0 ? 0 : 4 - binBuffer_size % 4;
+      binBuffer_size % alignment == 0 ? 0 : alignment - binBuffer_size % alignment;
 
   // v2: 12-byte header + 8-byte chunk headers. v3: 16-byte header + 16-byte chunk headers.
   const uint64_t headerSize = useV3 ? 16ull : 12ull;
@@ -9483,6 +9604,11 @@ static bool WriteBinaryGltfStream(std::ostream &stream,
                       : 0);
 
   const uint32_t chunk_encoding = 0;  // reserved (glTF 2.1); always 0
+
+  // Version 2 stores its lengths in 32 bits: refuse rather than write truncated ones.
+  if (!useV3 && length > (std::numeric_limits<uint32_t>::max)()) {
+    return false;
+  }
 
   stream.write(header.c_str(), std::streamsize(header.size()));
   stream.write(reinterpret_cast<const char *>(&version), sizeof(version));
@@ -9497,13 +9623,13 @@ static bool WriteBinaryGltfStream(std::ostream &stream,
   // JSON chunk info, then JSON data
   const uint64_t model_length = content_size + content_padding_size;
   const uint32_t model_format = 0x4E4F534A;
-  if (useV3) {
-    stream.write(reinterpret_cast<const char *>(&model_length),
-                 sizeof(model_length));
+  if (useV3) {  // draft-2.1 order: type, encoding, length
     stream.write(reinterpret_cast<const char *>(&model_format),
                  sizeof(model_format));
     stream.write(reinterpret_cast<const char *>(&chunk_encoding),
                  sizeof(chunk_encoding));
+    stream.write(reinterpret_cast<const char *>(&model_length),
+                 sizeof(model_length));
   } else {
     const uint32_t model_length32 = uint32_t(model_length);
     stream.write(reinterpret_cast<const char *>(&model_length32),
@@ -9523,12 +9649,12 @@ static bool WriteBinaryGltfStream(std::ostream &stream,
     const uint64_t bin_length = binBuffer_size + bin_padding_size;
     const uint32_t bin_format = 0x004e4942;
     if (useV3) {
-      stream.write(reinterpret_cast<const char *>(&bin_length),
-                   sizeof(bin_length));
       stream.write(reinterpret_cast<const char *>(&bin_format),
                    sizeof(bin_format));
       stream.write(reinterpret_cast<const char *>(&chunk_encoding),
                    sizeof(chunk_encoding));
+      stream.write(reinterpret_cast<const char *>(&bin_length),
+                   sizeof(bin_length));
     } else {
       const uint32_t bin_length32 = uint32_t(bin_length);
       stream.write(reinterpret_cast<const char *>(&bin_length32),

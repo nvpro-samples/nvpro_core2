@@ -446,6 +446,13 @@ PbrMaterial evaluateMaterial<F : IGltfTextureFetcher>(in GltfShadeMaterial mater
   // KHR_materials_dispersion
   pbrMat.dispersion = material.dispersion;
   pbrMat.wavelength = 0.0F;  // no path wavelength yet: the transmission lobe samples one per call (see applyDispersion)
+  // The view albedos come from tables the caller reads and sets with `pbrSetViewAlbedos` (bsdf_functions.h.slang);
+  // not positive: not provided.
+  pbrMat.sheenAlbedoView   = -1.0F;
+  pbrMat.ggxAlbedoView     = -1.0F;
+  pbrMat.ggxAlbedoCoatView = -1.0F;
+  pbrMat.ggxBView          = -1.0F;
+  pbrMat.diffuseViewHalf   = -1.0F;
 
   // KHR_materials_diffuse_transmission
   pbrMat.diffuseTransmissionFactor = material.diffuseTransmissionFactor;
