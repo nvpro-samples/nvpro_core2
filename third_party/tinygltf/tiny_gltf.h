@@ -576,7 +576,6 @@ struct AnimationSampler {
 
 struct Animation {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
   std::vector<AnimationChannel> channels;
   std::vector<AnimationSampler> samplers;
   Value extras;
@@ -593,7 +592,6 @@ struct Animation {
 
 struct Skin {
   std::string name;
-  std::string uid;              // glTF 2.1 unique ID (child-of-root)
   int inverseBindMatrices{-1};  // required here but not in the spec
   int skeleton{-1};             // The index of the node used as a skeleton root
   std::vector<int> joints;      // Indices of skeleton nodes
@@ -612,7 +610,6 @@ struct Skin {
 
 struct Sampler {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
   // glTF 2.0 spec does not define default value for `minFilter` and
   // `magFilter`. Set -1 in TinyGLTF(issue #186)
   int minFilter =
@@ -644,7 +641,6 @@ struct Sampler {
 
 struct Image {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
   int width{-1};
   int height{-1};
   int component{-1};
@@ -678,7 +674,6 @@ struct Image {
 
 struct Texture {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
 
   int sampler{-1};
   int source{-1};
@@ -777,7 +772,6 @@ struct PbrMetallicRoughness {
 // to keep a single material model
 struct Material {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
 
   std::vector<double> emissiveFactor{0.0, 0.0, 0.0};  // length 3. default [0, 0, 0]
   double emissiveStrength{1.0};  // glTF 2.1 core material.emissiveStrength (promoted from KHR_materials_emissive_strength); default 1.0, min 0.0
@@ -963,7 +957,6 @@ struct OrthographicCamera {
 struct Camera {
   std::string type;  // required. "perspective" or "orthographic"
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
 
   PerspectiveCamera perspective;
   OrthographicCamera orthographic;
@@ -1007,7 +1000,6 @@ struct Primitive {
 
 struct Mesh {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
   std::vector<Primitive> primitives;
   std::vector<double> weights;  // weights to be applied to the Morph Targets
   ExtensionMap extensions;
@@ -1054,7 +1046,6 @@ class Node {
   int camera{-1};  // the index of the camera referenced by this node
 
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
   int skin{-1};
   int mesh{-1};
   int light{-1};    // light source index (KHR_lights_punctual)
@@ -1117,7 +1108,6 @@ struct Asset {
 
 struct Scene {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
   std::vector<int> nodes;
   std::vector<int> audioEmitters;  // KHR_audio global emitters
 
@@ -1131,6 +1121,24 @@ struct Scene {
   Scene() = default;
   DEFAULT_METHODS(Scene)
   bool operator==(const Scene &) const;
+};
+
+// glTF 2.1 - a unique ID entry (top-level "uniqueIds" object). The key in
+// Model::uniqueIds (the first of each pair) is the UID, `pointer` is an RFC 6901 JSON pointer to an
+// element of the asset's glTF JSON, e.g. "/nodes/3".
+struct UniqueId {
+  std::string pointer;  // JSON pointer (required)
+
+  ExtensionMap extensions;
+  Value extras;
+
+  // Filled when SetStoreOriginalJSONForExtrasAndExtensions is enabled.
+  std::string extras_json_string;
+  std::string extensions_json_string;
+
+  UniqueId() = default;
+  DEFAULT_METHODS(UniqueId)
+  bool operator==(const UniqueId &) const;
 };
 
 // glTF 2.1 - unified file references (top-level "files" array).
@@ -1317,7 +1325,6 @@ struct SpotLight {
 
 struct Light {
   std::string name;
-  std::string uid;  // glTF 2.1 unique ID (child-of-root)
   std::vector<double> color;
   double intensity{1.0};
   std::string type;
@@ -1446,6 +1453,10 @@ class Model {
   std::vector<File> files;                    // glTF 2.1 unified file references
   std::vector<ExternalAsset> externalAssets;  // glTF 2.1 external assets
   std::vector<Shape> shapes;                  // glTF 2.1 implicit shapes
+  // glTF 2.1 UID -> JSON pointer, in file order. A vector, not a map, so a
+  // load/save keeps the entries in file order. (The writer replaces a repeated
+  // key, see JsonAddMember, so a duplicate UID is written once.)
+  std::vector<std::pair<std::string, UniqueId>> uniqueIds;
 
   int defaultScene{-1};
   std::vector<std::string> extensionsUsed;
@@ -2330,7 +2341,7 @@ bool Model::operator==(const Model &other) const {
          this->skins == other.skins && this->textures == other.textures &&
          this->files == other.files &&
          this->externalAssets == other.externalAssets &&
-         this->shapes == other.shapes;
+         this->shapes == other.shapes && this->uniqueIds == other.uniqueIds;
 }
 bool BoundingVolume::operator==(const BoundingVolume &other) const {
   return this->shape == other.shape &&
@@ -2343,6 +2354,10 @@ bool FileAlias::operator==(const FileAlias &other) const {
   return this->name == other.name && this->alias == other.alias &&
          this->file == other.file && this->extensions == other.extensions &&
          this->extras == other.extras;
+}
+bool UniqueId::operator==(const UniqueId &other) const {
+  return this->pointer == other.pointer &&
+         this->extensions == other.extensions && this->extras == other.extras;
 }
 bool File::operator==(const File &other) const {
   return this->name == other.name && this->uri == other.uri &&
@@ -2392,7 +2407,7 @@ bool Node::operator==(const Node &other) const {
          this->extensions == other.extensions && this->extras == other.extras &&
          Equals(this->matrix, other.matrix) && this->mesh == other.mesh &&
          (this->light == other.light) && (this->emitter == other.emitter) &&
-         this->name == other.name && this->uid == other.uid &&
+         this->name == other.name &&
          this->externalAsset == other.externalAsset &&
          this->visible == other.visible &&
          this->boundingVolume == other.boundingVolume &&
@@ -3215,6 +3230,26 @@ bool WriteImageData(const std::string *basepath, const std::string *filename,
     return false;
   }
 
+  // Encoded bytes name their own format, whatever the file name says (a WebP, or a file with no
+  // extension): take the media type from the bytes so the URI never holds bare base64.
+  if (image->as_is && embedImages && !data.empty()) {
+    const std::vector<unsigned char> &d = data;
+    if (d.size() >= 4 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') {
+      header = "data:image/png;base64,";
+    } else if (d.size() >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) {
+      header = "data:image/jpeg;base64,";
+    } else if (d.size() >= 2 && d[0] == 'B' && d[1] == 'M') {
+      header = "data:image/bmp;base64,";
+    } else if (d.size() >= 4 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F' && d[3] == '8') {
+      header = "data:image/gif;base64,";
+    } else if (d.size() >= 12 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' &&
+               d[8] == 'W' && d[9] == 'E' && d[10] == 'B' && d[11] == 'P') {
+      header = "data:image/webp;base64,";
+    } else {
+      header = "data:application/octet-stream;base64,";  // KTX2, DDS, OpenEXR, ...: read back by their bytes
+    }
+  }
+
   if (embedImages) {
     // Embed base64-encoded image into URI
     if (data.size()) {
@@ -3769,6 +3804,11 @@ bool IsDataURI(const std::string &in) {
     return true;
   }
 
+  header = "data:image/webp;base64,";
+  if (in.find(header) == 0) {
+    return true;
+  }
+
   header = "data:text/plain;base64,";
   if (in.find(header) == 0) {
     return true;
@@ -3818,6 +3858,14 @@ bool DecodeDataURI(std::vector<unsigned char> *out, std::string &mime_type,
     header = "data:image/gif;base64,";
     if (in.find(header) == 0) {
       mime_type = "image/gif";
+      data = base64_decode(in.substr(header.size()));  // cut mime string.
+    }
+  }
+
+  if (data.empty()) {
+    header = "data:image/webp;base64,";
+    if (in.find(header) == 0) {
+      mime_type = "image/webp";
       data = base64_decode(in.substr(header.size()));  // cut mime string.
     }
   }
@@ -4734,7 +4782,6 @@ static bool ParseImage(Image *image, const int image_idx, std::string *err,
   bool hasURI = detail::FindMember(o, "uri", it);
 
   ParseStringProperty(&image->name, err, o, "name", false);
-  ParseStringProperty(&image->uid, err, o, "uid", false);
 
   if (hasBufferView && hasURI) {
     // Should not both defined.
@@ -4884,7 +4931,6 @@ static bool ParseTexture(Texture *texture, std::string *err,
                            store_original_json_for_extras_and_extensions);
 
   ParseStringProperty(&texture->name, err, o, "name", false);
-  ParseStringProperty(&texture->uid, err, o, "uid", false);
 
   return true;
 }
@@ -5613,7 +5659,6 @@ static bool ParseMesh(Mesh *mesh, Model *model,
                       bool store_original_json_for_extras_and_extensions,
                       ParseStrictness strictness) {
   ParseStringProperty(&mesh->name, err, o, "name", false);
-  ParseStringProperty(&mesh->uid, err, o, "uid", false);
 
   mesh->primitives.clear();
   detail::json_const_iterator primObject;
@@ -5663,7 +5708,6 @@ static bool ParseBoundingVolume(
 static bool ParseNode(Node *node, std::string *err, const detail::json &o,
                       bool store_original_json_for_extras_and_extensions) {
   ParseStringProperty(&node->name, err, o, "name", false);
-  ParseStringProperty(&node->uid, err, o, "uid", false);
 
   int skin = -1;
   ParseIntegerProperty(&skin, err, o, "skin", false);
@@ -5773,7 +5817,6 @@ static bool ParseNode(Node *node, std::string *err, const detail::json &o,
 static bool ParseScene(Scene *scene, std::string *err, const detail::json &o,
                        bool store_original_json_for_extras_and_extensions) {
   ParseStringProperty(&scene->name, err, o, "name", false);
-  ParseStringProperty(&scene->uid, err, o, "uid", false);
   ParseIntegerArrayProperty(&scene->nodes, err, o, "nodes", false);
 
   ParseExtrasAndExtensions(scene, err, o,
@@ -5811,6 +5854,15 @@ static bool ParseFileAlias(FileAlias *alias, std::string *err,
   alias->file = file;
 
   ParseExtrasAndExtensions(alias, err, o,
+                           store_original_json_for_extras_and_extensions);
+  return true;
+}
+
+static bool ParseUniqueId(UniqueId *uid, std::string *err,
+                          const detail::json &o,
+                          bool store_original_json_for_extras_and_extensions) {
+  ParseStringProperty(&uid->pointer, err, o, "pointer", true);
+  ParseExtrasAndExtensions(uid, err, o,
                            store_original_json_for_extras_and_extensions);
   return true;
 }
@@ -6011,7 +6063,6 @@ static bool ParseMaterial(Material *material, std::string *err, std::string *war
                           bool store_original_json_for_extras_and_extensions,
                           ParseStrictness strictness) {
   ParseStringProperty(&material->name, err, o, "name", /* required */ false);
-  ParseStringProperty(&material->uid, err, o, "uid", false);
 
   if (ParseNumberArrayProperty(&material->emissiveFactor, err, o,
                                "emissiveFactor",
@@ -6273,7 +6324,6 @@ static bool ParseAnimation(Animation *animation, std::string *err,
   }
 
   ParseStringProperty(&animation->name, err, o, "name", false);
-  ParseStringProperty(&animation->uid, err, o, "uid", false);
 
   ParseExtrasAndExtensions(animation, err, o,
                            store_original_json_for_extras_and_extensions);
@@ -6285,7 +6335,6 @@ static bool ParseSampler(Sampler *sampler, std::string *err,
                          const detail::json &o,
                          bool store_original_json_for_extras_and_extensions) {
   ParseStringProperty(&sampler->name, err, o, "name", false);
-  ParseStringProperty(&sampler->uid, err, o, "uid", false);
 
   int minFilter = -1;
   int magFilter = -1;
@@ -6317,7 +6366,6 @@ static bool ParseSampler(Sampler *sampler, std::string *err,
 static bool ParseSkin(Skin *skin, std::string *err, const detail::json &o,
                       bool store_original_json_for_extras_and_extensions) {
   ParseStringProperty(&skin->name, err, o, "name", false, "Skin");
-  ParseStringProperty(&skin->uid, err, o, "uid", false);
 
   std::vector<int> joints;
   if (!ParseIntegerArrayProperty(&joints, err, o, "joints", false, "Skin")) {
@@ -6493,7 +6541,6 @@ static bool ParseCamera(Camera *camera, std::string *err, const detail::json &o,
   }
 
   ParseStringProperty(&camera->name, err, o, "name", false);
-  ParseStringProperty(&camera->uid, err, o, "uid", false);
 
   ParseExtrasAndExtensions(camera, err, o,
                            store_original_json_for_extras_and_extensions);
@@ -6535,7 +6582,6 @@ static bool ParseLight(Light *light, std::string *err, const detail::json &o,
   }
 
   ParseStringProperty(&light->name, err, o, "name", false);
-  ParseStringProperty(&light->uid, err, o, "uid", false);
   ParseNumberArrayProperty(&light->color, err, o, "color", false);
   ParseNumberProperty(&light->range, err, o, "range", false);
   ParseNumberProperty(&light->intensity, err, o, "intensity", false);
@@ -7046,6 +7092,37 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
     if (!success) {
       return false;
+    }
+  }
+
+  // 8b2. Parse uniqueIds (glTF 2.1): an object mapping each UID to {pointer}.
+  {
+    detail::json_const_iterator uidsIt;
+    if (detail::FindMember(v, "uniqueIds", uidsIt)) {
+      const detail::json &uids = detail::GetValue(uidsIt);
+      if (!detail::IsObject(uids)) {
+        if (err) {
+          (*err) += "`uniqueIds' is not a JSON object.\n";
+        }
+        return false;
+      }
+      detail::json_const_iterator end = detail::ObjectEnd(uids);
+      for (detail::json_const_iterator it = detail::ObjectBegin(uids);
+           it != end; ++it) {
+        const detail::json &entry = detail::GetValue(it);
+        if (!detail::IsObject(entry)) {
+          if (err) {
+            (*err) += "`uniqueIds' entry is not a JSON object.\n";
+          }
+          return false;
+        }
+        UniqueId uid;
+        if (!ParseUniqueId(&uid, err, entry,
+                           store_original_json_for_extras_and_extensions_)) {
+          return false;
+        }
+        model->uniqueIds.emplace_back(detail::GetKey(it), std::move(uid));
+      }
     }
   }
 
@@ -8333,9 +8410,6 @@ static void SerializeGltfAnimation(const Animation &animation,
     detail::JsonAddMember(o, "samplers", std::move(samplers));
   }
 
-  if (!animation.uid.empty()) {
-    SerializeStringProperty("uid", animation.uid, o);
-  }
   SerializeExtrasAndExtensions(animation, o);
 }
 
@@ -8441,9 +8515,6 @@ static void SerializeGltfImage(const Image &image, const std::string &uri,
     SerializeStringProperty("name", image.name, o);
   }
 
-  if (!image.uid.empty()) {
-    SerializeStringProperty("uid", image.uid, o);
-  }
   SerializeExtrasAndExtensions(image, o);
 }
 
@@ -8592,9 +8663,6 @@ static void SerializeGltfMaterial(const Material &material, detail::json &o) {
   SerializeParameterMap(material.additionalValues, o);
 #endif
 
-  if (!material.uid.empty()) {
-    SerializeStringProperty("uid", material.uid, o);
-  }
   SerializeExtrasAndExtensions(material, o);
 
   // MSFT_lod
@@ -8688,9 +8756,6 @@ static void SerializeGltfMesh(const Mesh &mesh, detail::json &o) {
     SerializeStringProperty("name", mesh.name, o);
   }
 
-  if (!mesh.uid.empty()) {
-    SerializeStringProperty("uid", mesh.uid, o);
-  }
   SerializeExtrasAndExtensions(mesh, o);
 }
 
@@ -8712,9 +8777,6 @@ static void SerializeGltfLight(const Light &light, detail::json &o) {
     detail::json spot;
     SerializeSpotLight(light.spot, spot);
     detail::JsonAddMember(o, "spot", std::move(spot));
-  }
-  if (!light.uid.empty()) {
-    SerializeStringProperty("uid", light.uid, o);
   }
   SerializeExtrasAndExtensions(light, o);
 }
@@ -8831,9 +8893,6 @@ static void SerializeGltfNode(const Node &node, detail::json &o) {
     detail::JsonAddMember(o, "boundingVolume", std::move(boundingVolume));
   }
 
-  if (!node.uid.empty()) {
-    SerializeStringProperty("uid", node.uid, o);
-  }
   SerializeExtrasAndExtensions(node, o);
 
   // Note(agnat): If the asset was loaded from disk, the node may already
@@ -8943,9 +9002,6 @@ static void SerializeGltfSampler(const Sampler &sampler, detail::json &o) {
   if (!sampler.name.empty()) {
     SerializeStringProperty("name", sampler.name, o);
   }
-  if (!sampler.uid.empty()) {
-    SerializeStringProperty("uid", sampler.uid, o);
-  }
   if (sampler.magFilter != -1) {
     SerializeNumberProperty("magFilter", sampler.magFilter, o);
   }
@@ -8989,9 +9045,6 @@ static void SerializeGltfCamera(const Camera &camera, detail::json &o) {
   if (!camera.name.empty()) {
     SerializeStringProperty("name", camera.name, o);
   }
-  if (!camera.uid.empty()) {
-    SerializeStringProperty("uid", camera.uid, o);
-  }
 
   if (camera.type.compare("orthographic") == 0) {
     detail::json orthographic;
@@ -9013,9 +9066,6 @@ static void SerializeGltfScene(const Scene &scene, detail::json &o) {
 
   if (scene.name.size()) {
     SerializeStringProperty("name", scene.name, o);
-  }
-  if (!scene.uid.empty()) {
-    SerializeStringProperty("uid", scene.uid, o);
   }
   SerializeExtrasAndExtensions(scene, o);
 
@@ -9068,9 +9118,6 @@ static void SerializeGltfSkin(const Skin &skin, detail::json &o) {
     SerializeStringProperty("name", skin.name, o);
   }
 
-  if (!skin.uid.empty()) {
-    SerializeStringProperty("uid", skin.uid, o);
-  }
   SerializeExtrasAndExtensions(skin, o);
 }
 
@@ -9084,9 +9131,6 @@ static void SerializeGltfTexture(const Texture &texture, detail::json &o) {
   if (texture.name.size()) {
     SerializeStringProperty("name", texture.name, o);
   }
-  if (!texture.uid.empty()) {
-    SerializeStringProperty("uid", texture.uid, o);
-  }
   SerializeExtrasAndExtensions(texture, o);
 }
 
@@ -9099,6 +9143,11 @@ static void SerializeGltfFileAlias(const FileAlias &alias, detail::json &o) {
     SerializeStringProperty("name", alias.name, o);
   }
   SerializeExtrasAndExtensions(alias, o);
+}
+
+static void SerializeGltfUniqueId(const UniqueId &uid, detail::json &o) {
+  SerializeStringProperty("pointer", uid.pointer, o);
+  SerializeExtrasAndExtensions(uid, o);
 }
 
 static void SerializeGltfFile(const File &file, detail::json &o) {
@@ -9347,6 +9396,18 @@ static void SerializeGltfModel(const Model *model, detail::json &o) {
       detail::JsonPushBack(files, std::move(file));
     }
     detail::JsonAddMember(o, "files", std::move(files));
+  }
+
+  // UNIQUE IDS (glTF 2.1)
+  if (model->uniqueIds.size()) {
+    detail::json uniqueIds;
+    detail::JsonSetObject(uniqueIds);
+    for (const auto &entry : model->uniqueIds) {
+      detail::json uid;
+      SerializeGltfUniqueId(entry.second, uid);
+      detail::JsonAddMember(uniqueIds, entry.first.c_str(), std::move(uid));
+    }
+    detail::JsonAddMember(o, "uniqueIds", std::move(uniqueIds));
   }
 
   // EXTERNAL ASSETS (glTF 2.1)

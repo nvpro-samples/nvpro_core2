@@ -187,65 +187,61 @@ VkResult nvvk::saveImageToFile(VkDevice                     device,
                                const std::filesystem::path& filename,
                                int                          quality /*= 100*/)
 {
-  // Get layout of the image (including offset and row pitch)
-  VkImageSubresource  subResource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
-  VkSubresourceLayout subResourceLayout;
-  vkGetImageSubresourceLayout(device, dstImage, &subResource, &subResourceLayout);
-
-  // Map image memory so we can start copying from it
-  const char* data = nullptr;
-  NVVK_FAIL_RETURN(vkMapMemory(device, dstImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data));
-  data += subResourceLayout.offset;
-
   std::string filenameUtf8 = nvutils::utf8FromPath(filename);
-
-  // Lambda to copy image data with proper type handling
-  auto copyImageData = [&](auto& pixels, size_t bytesPerPixel) {
-    for(uint32_t y = 0; y < size.height; y++)
-    {
-      memcpy(pixels.data() + y * size.width * 4, data, static_cast<size_t>(size.width) * bytesPerPixel);
-      data += subResourceLayout.rowPitch;
-    }
-  };
 
   // Check the extension and perform actions accordingly
   int writeResult = 0;
-  if(nvutils::extensionMatches(filename, ".png"))
+  if(nvutils::extensionMatches(filename, ".hdr"))
   {
-    std::vector<uint8_t> pixels8(size.width * size.height * 4);
-    copyImageData(pixels8, 4 * sizeof(uint8_t));
-    writeResult = stbi_write_png(filenameUtf8.c_str(), size.width, size.height, 4, pixels8.data(), size.width * 4);
-  }
-  else if(nvutils::extensionMatches(filename, ".jpg") || nvutils::extensionMatches(filename, ".jpeg"))
-  {
-    std::vector<uint8_t> pixels8(size.width * size.height * 4);
-    copyImageData(pixels8, 4 * sizeof(uint8_t));
-    writeResult = stbi_write_jpg(filenameUtf8.c_str(), size.width, size.height, 4, pixels8.data(), quality);
-  }
-  else if(nvutils::extensionMatches(filename, ".bmp"))
-  {
-    std::vector<uint8_t> pixels8(size.width * size.height * 4);
-    copyImageData(pixels8, 4 * sizeof(uint8_t));
-    writeResult = stbi_write_bmp(filenameUtf8.c_str(), size.width, size.height, 4, pixels8.data());
-  }
-  else if(nvutils::extensionMatches(filename, ".hdr"))
-  {
-    std::vector<float> pixels(size.width * size.height * 4);
-    copyImageData(pixels, 4 * sizeof(float));
+    // Float readback: the only format that does not go through readbackImageToRgba8
+    VkImageSubresource  subResource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkSubresourceLayout subResourceLayout;
+    vkGetImageSubresourceLayout(device, dstImage, &subResource, &subResourceLayout);
+
+    const char* data = nullptr;
+    NVVK_FAIL_RETURN(vkMapMemory(device, dstImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data));
+    data += subResourceLayout.offset;
+
+    const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, dstImageMemory, 0, VK_WHOLE_SIZE};
+    const VkResult            result = vkInvalidateMappedMemoryRanges(device, 1, &range);
+    if(result != VK_SUCCESS)
+    {
+      vkUnmapMemory(device, dstImageMemory);
+      return result;
+    }
+
+    const size_t       rowBytes = static_cast<size_t>(size.width) * 4 * sizeof(float);
+    std::vector<float> pixels(static_cast<size_t>(size.width) * size.height * 4);
+    for(uint32_t y = 0; y < size.height; y++)
+    {
+      memcpy(reinterpret_cast<uint8_t*>(pixels.data()) + y * rowBytes, data, rowBytes);
+      data += subResourceLayout.rowPitch;
+    }
+    vkUnmapMemory(device, dstImageMemory);
     writeResult = stbi_write_hdr(filenameUtf8.c_str(), size.width, size.height, 4, pixels.data());
   }
   else
   {
-    LOGW("Screenshot: unknown file extension, saving as PNG\n");
-    std::filesystem::path path = filename;
-    path.replace_extension(".png");
-    filenameUtf8 = nvutils::utf8FromPath(path);
-    std::vector<uint8_t> pixels8(size.width * size.height * 4);
-    copyImageData(pixels8, 4 * sizeof(uint8_t));
-    writeResult = stbi_write_png(filenameUtf8.c_str(), size.width, size.height, 4, pixels8.data(), size.width * 4);
-  }
+    const bool isJpg = nvutils::extensionMatches(filename, ".jpg") || nvutils::extensionMatches(filename, ".jpeg");
+    const bool isBmp = nvutils::extensionMatches(filename, ".bmp");
+    const bool isPng = nvutils::extensionMatches(filename, ".png");
+    if(!isJpg && !isBmp && !isPng)
+    {
+      LOGW("Screenshot: unknown file extension, saving as PNG\n");
+      std::filesystem::path path = filename;
+      path.replace_extension(".png");
+      filenameUtf8 = nvutils::utf8FromPath(path);
+    }
 
-  vkUnmapMemory(device, dstImageMemory);
+    std::vector<uint8_t> pixels8;
+    NVVK_FAIL_RETURN(readbackImageToRgba8(device, dstImage, dstImageMemory, size, pixels8));
+    if(isJpg)
+      writeResult = stbi_write_jpg(filenameUtf8.c_str(), size.width, size.height, 4, pixels8.data(), quality);
+    else if(isBmp)
+      writeResult = stbi_write_bmp(filenameUtf8.c_str(), size.width, size.height, 4, pixels8.data());
+    else
+      writeResult = stbi_write_png(filenameUtf8.c_str(), size.width, size.height, 4, pixels8.data(), size.width * 4);
+  }
 
   if(writeResult == 0)
   {
@@ -256,16 +252,65 @@ VkResult nvvk::saveImageToFile(VkDevice                     device,
   return VK_SUCCESS;
 }
 
-VkResult nvvk::encodeImageToPng(VkDevice device, VkImage dstImage, VkDeviceMemory dstImageMemory, VkExtent2D size, std::vector<uint8_t>& pngData)
+VkResult nvvk::readbackImageToRgba8(VkDevice device, VkImage dstImage, VkDeviceMemory dstImageMemory, VkExtent2D size, std::vector<uint8_t>& pixels)
 {
-  pngData.clear();
+  const size_t rowBytes = static_cast<size_t>(size.width) * 4;
+  pixels.resize(rowBytes * size.height);
+
   VkImageSubresource  subResource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
   VkSubresourceLayout subResourceLayout;
   vkGetImageSubresourceLayout(device, dstImage, &subResource, &subResourceLayout);
 
-  const char* data = nullptr;
+  const uint8_t* data = nullptr;
   NVVK_FAIL_RETURN(vkMapMemory(device, dstImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data));
   data += subResourceLayout.offset;
+
+  // Make the device's writes visible to the host; a no-op on coherent memory
+  const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, dstImageMemory, 0, VK_WHOLE_SIZE};
+  const VkResult            result = vkInvalidateMappedMemoryRanges(device, 1, &range);
+  if(result != VK_SUCCESS)
+  {
+    vkUnmapMemory(device, dstImageMemory);
+    return result;
+  }
+
+  // One sequential pass over the mapping. The readback memory can be uncached on the host, so everything
+  // after this (PNG filters, WebP transforms, ...) must work from the copy, not from the mapping.
+  for(uint32_t y = 0; y < size.height; y++)
+  {
+    memcpy(pixels.data() + y * rowBytes, data, rowBytes);
+    data += subResourceLayout.rowPitch;
+  }
+  vkUnmapMemory(device, dstImageMemory);
+  return VK_SUCCESS;
+}
+
+VkResult nvvk::readbackImageToRgba8(VkDevice              device,
+                                    VkPhysicalDevice      physicalDevice,
+                                    VkCommandPool         cmdPool,
+                                    VkQueue               queue,
+                                    VkImage               srcImage,
+                                    VkExtent2D            size,
+                                    std::vector<uint8_t>& pixels,
+                                    VkImageLayout         srcLayout)
+{
+  pixels.clear();
+  VkImage        dstImage{};
+  VkDeviceMemory dstImageMemory{};
+  VkResult       result = imageToLinearBlocking(device, physicalDevice, cmdPool, queue, srcImage, size,
+                                                VK_FORMAT_R8G8B8A8_UNORM, srcLayout, dstImage, dstImageMemory);
+  if(result == VK_SUCCESS)
+    result = readbackImageToRgba8(device, dstImage, dstImageMemory, size, pixels);
+
+  destroyLinearImage(device, dstImage, dstImageMemory);
+  return result;
+}
+
+VkResult nvvk::encodeImageToPng(VkDevice device, VkImage dstImage, VkDeviceMemory dstImageMemory, VkExtent2D size, std::vector<uint8_t>& pngData)
+{
+  pngData.clear();
+  std::vector<uint8_t> pixels;
+  NVVK_FAIL_RETURN(readbackImageToRgba8(device, dstImage, dstImageMemory, size, pixels));
 
   struct WriteContext
   {
@@ -291,8 +336,7 @@ VkResult nvvk::encodeImageToPng(VkDevice device, VkImage dstImage, VkDeviceMemor
   };
 
   const int written =
-      stbi_write_png_to_func(write, &context, size.width, size.height, 4, data, static_cast<int>(subResourceLayout.rowPitch));
-  vkUnmapMemory(device, dstImageMemory);
+      stbi_write_png_to_func(write, &context, size.width, size.height, 4, pixels.data(), static_cast<int>(size.width * 4));
 
   if(context.failed)
   {

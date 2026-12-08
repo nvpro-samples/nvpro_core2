@@ -72,6 +72,21 @@ VkResult saveImageToFile(VkDevice                     device,
                          VkImageLayout                srcLayout        = VK_IMAGE_LAYOUT_GENERAL,
                          bool                         forceOpaqueAlpha = false);
 
+// Copies an RGBA8 linear image into a tightly packed vector (width * height * 4 bytes). Work from this copy,
+// not from the mapped memory, which can be uncached on the host and very slow to read repeatedly.
+VkResult readbackImageToRgba8(VkDevice device, VkImage dstImage, VkDeviceMemory dstImageMemory, VkExtent2D size, std::vector<uint8_t>& pixels);
+
+// Same for an arbitrary image, through a blocking linear readback. This waits for the device to become idle
+// and submits a temporary command buffer on queue.
+VkResult readbackImageToRgba8(VkDevice              device,
+                              VkPhysicalDevice      physicalDevice,
+                              VkCommandPool         cmdPool,
+                              VkQueue               queue,
+                              VkImage               srcImage,
+                              VkExtent2D            size,
+                              std::vector<uint8_t>& pixels,
+                              VkImageLayout         srcLayout = VK_IMAGE_LAYOUT_GENERAL);
+
 // Encodes an RGBA8 linear image as PNG bytes in memory.
 VkResult encodeImageToPng(VkDevice device, VkImage dstImage, VkDeviceMemory dstImageMemory, VkExtent2D size, std::vector<uint8_t>& pngData);
 
