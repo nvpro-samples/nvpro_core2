@@ -1282,9 +1282,27 @@ struct PlaneShape {
   bool operator==(const PlaneShape &) const;
 };
 
+// glTF 2.1 - the mesh-based shapes: `convexMesh` (the convex hull of a mesh) and `mesh` (the mesh as
+// is) both refer to a mesh of the file. PROVISIONAL(draft glTF 2.1 shapes, Khronos PR 2636): the
+// parameter block holds the mesh index only.
+struct MeshShape {
+  int mesh{-1};  // index into Model::meshes (required)
+
+  ExtensionMap extensions;
+  Value extras;
+
+  // Filled when SetStoreOriginalJSONForExtrasAndExtensions is enabled.
+  std::string extras_json_string;
+  std::string extensions_json_string;
+
+  MeshShape() = default;
+  DEFAULT_METHODS(MeshShape)
+  bool operator==(const MeshShape &) const;
+};
+
 // glTF 2.1 - an implicit shape (top-level "shapes" array). `type` selects one of
-// "box" / "sphere" / "capsule" / "cylinder" / "plane"; the matching sub-object holds its
-// parameters.
+// "box" / "sphere" / "capsule" / "cylinder" / "plane" / "convexMesh" / "mesh"; the matching
+// sub-object holds its parameters.
 struct Shape {
   std::string type;  // required. one of the implicit shape types
   std::string name;
@@ -1294,6 +1312,8 @@ struct Shape {
   CapsuleShape capsule;
   CylinderShape cylinder;
   PlaneShape plane;
+  MeshShape convexMesh;  // type "convexMesh"
+  MeshShape mesh;        // type "mesh"
 
   ExtensionMap extensions;
   Value extras;
@@ -2395,11 +2415,16 @@ bool PlaneShape::operator==(const PlaneShape &other) const {
          TINYGLTF_DOUBLE_EQUAL(this->sizeZ, other.sizeZ) &&
          this->extensions == other.extensions && this->extras == other.extras;
 }
+bool MeshShape::operator==(const MeshShape &other) const {
+  return this->mesh == other.mesh && this->extensions == other.extensions &&
+         this->extras == other.extras;
+}
 bool Shape::operator==(const Shape &other) const {
   return this->type == other.type && this->name == other.name &&
          this->box == other.box && this->sphere == other.sphere &&
          this->capsule == other.capsule && this->cylinder == other.cylinder &&
-         this->plane == other.plane &&
+         this->plane == other.plane && this->convexMesh == other.convexMesh &&
+         this->mesh == other.mesh &&
          this->extensions == other.extensions && this->extras == other.extras;
 }
 bool Node::operator==(const Node &other) const {
@@ -5960,6 +5985,15 @@ static bool ParseCylinderShape(
   return true;
 }
 
+static bool ParseMeshShape(MeshShape *shape, std::string *err,
+                           const detail::json &o,
+                           bool store_original_json_for_extras_and_extensions) {
+  ParseIntegerProperty(&shape->mesh, err, o, "mesh", false);
+  ParseExtrasAndExtensions(shape, err, o,
+                           store_original_json_for_extras_and_extensions);
+  return true;
+}
+
 static bool ParseShape(Shape *shape, std::string *err, const detail::json &o,
                        bool store_original_json_for_extras_and_extensions) {
   if (!ParseStringProperty(&shape->type, err, o, "type", true, "Shape")) {
@@ -6003,6 +6037,20 @@ static bool ParseShape(Shape *shape, std::string *err, const detail::json &o,
     ParseNumberProperty(&shape->plane.sizeZ, err, planeObj, "sizeZ", false);
     ParseExtrasAndExtensions(&shape->plane, err, planeObj,
                              store_original_json_for_extras_and_extensions);
+  } else if (shape->type.compare("convexMesh") == 0 &&
+             detail::FindMember(o, "convexMesh", subIt) &&
+             detail::IsObject(detail::GetValue(subIt))) {
+    if (!ParseMeshShape(&shape->convexMesh, err, detail::GetValue(subIt),
+                        store_original_json_for_extras_and_extensions)) {
+      return false;
+    }
+  } else if (shape->type.compare("mesh") == 0 &&
+             detail::FindMember(o, "mesh", subIt) &&
+             detail::IsObject(detail::GetValue(subIt))) {
+    if (!ParseMeshShape(&shape->mesh, err, detail::GetValue(subIt),
+                        store_original_json_for_extras_and_extensions)) {
+      return false;
+    }
   }
 
   ParseExtrasAndExtensions(shape, err, o,
@@ -9213,6 +9261,13 @@ static void SerializeGltfCylinderShape(const CylinderShape &shape,
   SerializeExtrasAndExtensions(shape, o);
 }
 
+static void SerializeGltfMeshShape(const MeshShape &shape, detail::json &o) {
+  if (shape.mesh >= 0) {
+    SerializeNumberProperty<int>("mesh", shape.mesh, o);
+  }
+  SerializeExtrasAndExtensions(shape, o);
+}
+
 static void SerializeGltfShape(const Shape &shape, detail::json &o) {
   SerializeStringProperty("type", shape.type, o);
   if (!shape.name.empty()) {
@@ -9245,6 +9300,14 @@ static void SerializeGltfShape(const Shape &shape, detail::json &o) {
     }
     SerializeExtrasAndExtensions(shape.plane, plane);
     detail::JsonAddMember(o, "plane", std::move(plane));
+  } else if (shape.type.compare("convexMesh") == 0) {
+    detail::json convexMesh;
+    SerializeGltfMeshShape(shape.convexMesh, convexMesh);
+    detail::JsonAddMember(o, "convexMesh", std::move(convexMesh));
+  } else if (shape.type.compare("mesh") == 0) {
+    detail::json mesh;
+    SerializeGltfMeshShape(shape.mesh, mesh);
+    detail::JsonAddMember(o, "mesh", std::move(mesh));
   }
 
   SerializeExtrasAndExtensions(shape, o);
