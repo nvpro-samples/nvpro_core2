@@ -6727,12 +6727,20 @@ static bool ParseAudioSource(
 
 namespace detail {
 
-template <typename Callback>
-bool ForEachInArray(const detail::json &_v, const char *member, Callback &&cb) {
+template <typename T, typename Callback>
+bool ForEachInArray(const detail::json &_v, const char *member,
+                    std::vector<T> &output, Callback &&cb) {
   detail::json_const_iterator itm;
   if (detail::FindMember(_v, member, itm) &&
       detail::IsArray(detail::GetValue(itm))) {
     const detail::json &root = detail::GetValue(itm);
+    // Reserve without constructing entries. Parsing still appends only valid
+    // elements, and a growing vector never has to move earlier nodes.
+#ifdef TINYGLTF_USE_RAPIDJSON
+    output.reserve(output.size() + root.Size());
+#else
+    output.reserve(output.size() + root.size());
+#endif
     auto it = detail::ArrayBegin(root);
     auto end = detail::ArrayEnd(root);
     for (; it != end; ++it) {
@@ -6893,7 +6901,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 2. Parse extensionUsed
   {
-    ForEachInArray(v, "extensionsUsed", [&](const detail::json &o) {
+    ForEachInArray(v, "extensionsUsed", model->extensionsUsed, [&](const detail::json &o) {
       std::string str;
       detail::GetString(o, str);
       model->extensionsUsed.emplace_back(std::move(str));
@@ -6902,7 +6910,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
   }
 
   {
-    ForEachInArray(v, "extensionsRequired", [&](const detail::json &o) {
+    ForEachInArray(v, "extensionsRequired", model->extensionsRequired, [&](const detail::json &o) {
       std::string str;
       detail::GetString(o, str);
       model->extensionsRequired.emplace_back(std::move(str));
@@ -6912,7 +6920,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 3. Parse Buffer
   {
-    bool success = ForEachInArray(v, "buffers", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "buffers", model->buffers, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`buffers' does not contain an JSON object.";
@@ -6937,20 +6945,19 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
   }
   // 4. Parse BufferView
   {
-    bool success = ForEachInArray(v, "bufferViews", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "bufferViews", model->bufferViews, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`bufferViews' does not contain an JSON object.";
         }
         return false;
       }
-      BufferView bufferView;
-      if (!ParseBufferView(&bufferView, err, o,
+      model->bufferViews.emplace_back();
+      if (!ParseBufferView(&model->bufferViews.back(), err, o,
                            store_original_json_for_extras_and_extensions_)) {
+        model->bufferViews.pop_back();
         return false;
       }
-
-      model->bufferViews.emplace_back(std::move(bufferView));
       return true;
     });
 
@@ -6961,20 +6968,19 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 5. Parse Accessor
   {
-    bool success = ForEachInArray(v, "accessors", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "accessors", model->accessors, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`accessors' does not contain an JSON object.";
         }
         return false;
       }
-      Accessor accessor;
-      if (!ParseAccessor(&accessor, err, o,
+      model->accessors.emplace_back();
+      if (!ParseAccessor(&model->accessors.back(), err, o,
                          store_original_json_for_extras_and_extensions_)) {
+        model->accessors.pop_back();
         return false;
       }
-
-      model->accessors.emplace_back(std::move(accessor));
       return true;
     });
 
@@ -6985,7 +6991,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 6. Parse Mesh
   {
-    bool success = ForEachInArray(v, "meshes", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "meshes", model->meshes, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`meshes' does not contain an JSON object.";
@@ -7072,20 +7078,19 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 7. Parse Node
   {
-    bool success = ForEachInArray(v, "nodes", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "nodes", model->nodes, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`nodes' does not contain an JSON object.";
         }
         return false;
       }
-      Node node;
-      if (!ParseNode(&node, err, o,
+      model->nodes.emplace_back();
+      if (!ParseNode(&model->nodes.back(), err, o,
                      store_original_json_for_extras_and_extensions_)) {
+        model->nodes.pop_back();
         return false;
       }
-
-      model->nodes.emplace_back(std::move(node));
       return true;
     });
 
@@ -7096,7 +7101,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 8. Parse scenes.
   {
-    bool success = ForEachInArray(v, "scenes", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "scenes", model->scenes, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`scenes' does not contain an JSON object.";
@@ -7121,7 +7126,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 8b. Parse files (glTF 2.1 unified file references).
   {
-    bool success = ForEachInArray(v, "files", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "files", model->files, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`files' does not contain an JSON object.";
@@ -7177,7 +7182,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
   // 8c. Parse external assets (glTF 2.1).
   {
     bool success =
-        ForEachInArray(v, "externalAssets", [&](const detail::json &o) {
+        ForEachInArray(v, "externalAssets", model->externalAssets, [&](const detail::json &o) {
           if (!detail::IsObject(o)) {
             if (err) {
               (*err) += "`externalAssets' does not contain an JSON object.";
@@ -7201,7 +7206,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 8d. Parse shapes (glTF 2.1).
   {
-    bool success = ForEachInArray(v, "shapes", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "shapes", model->shapes, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`shapes' does not contain an JSON object.";
@@ -7235,7 +7240,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 10. Parse Material
   {
-    bool success = ForEachInArray(v, "materials", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "materials", model->materials, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`materials' does not contain an JSON object.";
@@ -7276,7 +7281,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   {
     int idx = 0;
-    bool success = ForEachInArray(v, "images", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "images", model->images, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "image[" + std::to_string(idx) + "] is not a JSON object.";
@@ -7352,7 +7357,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 12. Parse Texture
   {
-    bool success = ForEachInArray(v, "textures", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "textures", model->textures, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`textures' does not contain an JSON object.";
@@ -7377,7 +7382,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 13. Parse Animation
   {
-    bool success = ForEachInArray(v, "animations", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "animations", model->animations, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`animations' does not contain an JSON object.";
@@ -7401,7 +7406,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 14. Parse Skin
   {
-    bool success = ForEachInArray(v, "skins", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "skins", model->skins, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`skins' does not contain an JSON object.";
@@ -7425,7 +7430,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 15. Parse Sampler
   {
-    bool success = ForEachInArray(v, "samplers", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "samplers", model->samplers, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`samplers' does not contain an JSON object.";
@@ -7449,7 +7454,7 @@ bool TinyGLTF::LoadFromString(Model *model, std::string *err, std::string *warn,
 
   // 16. Parse Camera
   {
-    bool success = ForEachInArray(v, "cameras", [&](const detail::json &o) {
+    bool success = ForEachInArray(v, "cameras", model->cameras, [&](const detail::json &o) {
       if (!detail::IsObject(o)) {
         if (err) {
           (*err) += "`cameras' does not contain an JSON object.";
